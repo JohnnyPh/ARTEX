@@ -41,7 +41,9 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	}
 	epoch := tc.mcpEpoch
 	b.mu.Unlock()
-	if _, err := b.ensureTaskState(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, &epoch); err != nil {
+	// MCP setup must preserve the capture topology selected by the task's Bash
+	// execution. A task-local MCP has no authority to enable or disable it.
+	if _, err := b.ensureTaskState(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, nil, &epoch); err != nil {
 		return out, err
 	}
 	tc.cleanupMu.Lock()

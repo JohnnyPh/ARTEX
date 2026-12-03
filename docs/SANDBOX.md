@@ -14,8 +14,9 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    `/var/run/docker.sock`, set automatically for rootless Podman), and it is always
    mounted at `/var/run/docker.sock` inside the runner so that path is the only one
    the runner ever dials. Requires `Authorization: Bearer $ARTEX_RUNNER_TOKEN`
-   on every endpoint including `GET /v1/health`. Creates and tracks one worker +
-   one egress proxy per task by Docker label (`artex.task=<id>`).
+   on every endpoint including `GET /v1/health`. Creates and tracks one worker,
+   one egress proxy, and (when enabled) one recorder per task by Docker label
+   (`artex.task=<id>`).
 3. **`artex-worker-<id>` (`artex-worker:local`)**: Runs as `10001:10001`,
    `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`,
    `--pids-limit 512`, `--memory 2g`, `--cpus 2`, bounded `tmpfs` on `/tmp` and
@@ -37,6 +38,21 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    stay reachable when a scope covers them.
    `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
    names. Logs one JSON line per connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
+5. **`artex-rec-<id>` (`artex-recorder:local`, opt-in)**: When both
+   `ARTEX_SANDBOX_RECORDER_ENABLED=true` and System → Traffic capture are on,
+   the worker's `HTTP_PROXY`/`HTTPS_PROXY` point here and the recorder's only
+   upstream is `artex-egress-<id>:3128`. It records HTTP(S) into the panel's
+   traffic store, while egress remains the policy and dialing boundary. The
+   worker trusts the recorder CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+   `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`, and `NODE_EXTRA_CA_CERTS`.
+
+The runner needs `ARTEX_RECORDER_IMAGE`, `ARTEX_HOST_TRAFFIC_ROOT`, and the
+recorder enable flag. The panel needs the same enable flag so prompts describe
+the actual capture boundary. The flag defaults off. Toggling Traffic capture in
+the UI creates or removes the recorder and recreates the disposable worker on
+its next command; it does not change the task workspace. SOCKS5 (`ALL_PROXY`),
+UDP, raw TCP, and a command that explicitly bypasses proxy variables are not
+captured.
 
 ## Running with the sandbox
 

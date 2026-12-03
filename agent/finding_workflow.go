@@ -64,6 +64,11 @@ func TrafficCaptureEnabled() func() bool {
 	return trafficCaptureHook
 }
 
+func trafficCaptureEnabled() bool {
+	f := TrafficCaptureEnabled()
+	return f != nil && f()
+}
+
 func trafficCaptureExplicitlyOff() bool {
 	f := TrafficCaptureEnabled()
 	return f != nil && !f()

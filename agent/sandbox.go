@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -47,6 +48,17 @@ func CurrentSandboxExecutor() *SandboxExecutor {
 func SandboxRequired() bool {
 	ex := activeSandboxExecutor.Load()
 	return ex != nil && ex.Mode == sandbox.ModeRequired
+}
+
+// SandboxRecorderEnabled reports whether Docker workers are routed through the
+// per-task HTTP(S) recorder before the egress policy proxy.
+func SandboxRecorderEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_RECORDER_ENABLED"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // SandboxRunInfo carries per-task sandbox metadata on context.Context.
@@ -150,12 +162,13 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		return sandbox.ExecResponse{}, err
 	}
 	req := sandbox.ExecRequest{
-		Argv:         argv,
-		Workdir:      containerWorkdir(info.TaskDir, workingDir),
-		TimeoutMS:    timeoutMS,
-		Env:          sandbox.FilterPanelEnv(env),
-		ScopeDomains: info.ScopeDomains,
-		ScopeCIDRs:   info.ScopeCIDRs,
+		Argv:          argv,
+		Workdir:       containerWorkdir(info.TaskDir, workingDir),
+		TimeoutMS:     timeoutMS,
+		Env:           sandbox.FilterPanelEnv(env),
+		ScopeDomains:  info.ScopeDomains,
+		ScopeCIDRs:    info.ScopeCIDRs,
+		RecordTraffic: SandboxRecorderEnabled() && trafficCaptureEnabled(),
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	// A run deadline or task cancellation says nothing about runner health.

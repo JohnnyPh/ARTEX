@@ -25,6 +25,15 @@ func envOr(k, def string) string {
 	return def
 }
 
+func envBool(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // parseDNSList splits ARTEX_TASK_DNS (comma, space, tab or newline separated
 // IPv4/IPv6 addresses) into the DockerConfig.TaskDNS slice. Invalid entries
 // are dropped with a warning rather than failing the runner: DNS placement
@@ -52,6 +61,7 @@ func buildBackend() (sandbox.Backend, error) {
 	auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
 	workerImage := envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage)
 	proxyImage := envOr(sandbox.EnvProxyImage, sandbox.DefaultProxyImage)
+	recorderImage := envOr(sandbox.EnvRecorderImage, sandbox.DefaultRecorderImage)
 
 	switch kind := strings.ToLower(envOr(sandbox.EnvRunnerBackend, sandbox.BackendDocker)); kind {
 	case sandbox.BackendDocker:
@@ -69,10 +79,14 @@ func buildBackend() (sandbox.Backend, error) {
 			MCPProfiles:       profiles,
 			WorkerImage:       workerImage,
 			ProxyImage:        proxyImage,
+			RecorderImage:     recorderImage,
+			RecorderEnabled:   envBool("ARTEX_SANDBOX_RECORDER_ENABLED"),
 			WorkspaceRoot:     wsRoot,
 			HostWorkspaceRoot: envOr("ARTEX_HOST_WORKSPACE_ROOT", wsRoot),
 			AuditRoot:         auditRoot,
 			HostAuditRoot:     envOr("ARTEX_HOST_AUDIT_ROOT", auditRoot),
+			TrafficRoot:       envOr(sandbox.EnvTrafficRoot, sandbox.DefaultTrafficRoot),
+			HostTrafficRoot:   strings.TrimSpace(os.Getenv("ARTEX_HOST_TRAFFIC_ROOT")),
 			TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
 			EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
 			TaskDNS:           parseDNSList(os.Getenv("ARTEX_TASK_DNS")),
