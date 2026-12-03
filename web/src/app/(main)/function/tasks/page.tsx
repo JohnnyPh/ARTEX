@@ -3219,8 +3219,8 @@ function CreateTaskSheet({
       .catch(() => dispatch({ type: "companiesLoaded", companies: [] }));
   }, []);
 
-  // pickFiles uploads the chosen files into this draft's staging dir and appends their
-  // absolute paths to the description; the task's agents open them by path via Read/Bash.
+  // pickFiles uploads into this draft's staging dir and appends the future
+  // task-workspace paths to the description.
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
     // crypto.randomUUID is only available in secure contexts (https/localhost); degrade when accessed via IP+http.
@@ -3233,7 +3233,7 @@ function CreateTaskSheet({
       const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
       dispatch({
         type: "filesUploaded",
-        manifestLines: r.attachments.map((a) => `- ${a.abs ?? a.path} (${formatBytes(a.size)})`),
+        manifestLines: r.attachments.map((a) => `- ../main/${a.path} (${formatBytes(a.size)})`),
       });
     } catch (e) {
       toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
@@ -3270,6 +3270,7 @@ function CreateTaskSheet({
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
+        draftId: uploadCount > 0 ? draftIdRef.current : undefined,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3369,7 +3370,7 @@ function CreateTaskSheet({
                 value={description}
                 onChange={(e) => setField({ description: e.target.value })}
               />
-              {/* Upload files (multi-select): staged under drafts/, with absolute paths appended to the description above so the worker can open them with Read/Bash. */}
+              {/* Upload files are staged under drafts/ and adopted into the task workspace on creation. */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   ref={fileInputRef}
@@ -3391,13 +3392,13 @@ function CreateTaskSheet({
                 <span className="text-muted-foreground text-xs">
                   {uploadCount > 0
                     ? t(
-                        "{count} files uploaded; their absolute paths were appended to the end of the description (editable)",
+                        "{count} files uploaded; their task-workspace paths were appended to the description (editable)",
                         {
                           count: uploadCount,
                         },
                       )
                     : t(
-                        "Multi-select; after upload, absolute file paths are appended to the description for the worker to open with Read/Bash",
+                        "Multi-select; uploaded files are moved into the task workspace for every worker to open with Bash",
                       )}
                 </span>
               </div>

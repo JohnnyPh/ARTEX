@@ -1928,6 +1928,9 @@ type createTaskReq struct {
 	// Credentials: test accounts declared at creation (#3). An empty password means
 	// "agent generates": the agent registers that account and records it back.
 	Credentials []taskCredentialReq `json:"credentials,omitempty"`
+	// DraftID identifies uploads staged before the task had an ID. The server
+	// adopts them into this task's workspace before launching any agent.
+	DraftID string `json:"draft_id,omitempty"`
 }
 
 type taskCredentialReq struct {
@@ -1990,6 +1993,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid task-level intercept rules: "+err.Error())
 		return
 	}
+	if req.DraftID != "" {
+		if err := validateTaskDraftUploads(s.m.dir, req.DraftID); err != nil {
+			writeErr(w, 400, "invalid task upload draft: "+err.Error())
+			return
+		}
+	}
 	if err := s.checkSandboxReady(r.Context()); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -2014,6 +2023,17 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if req.DraftID != "" {
+		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		if err := adoptTaskDraftUploads(s.m.dir, req.DraftID, taskID); err != nil {
+			_, cleanupErr := s.m.DeleteTask(t.ID, DeleteTaskOptions{DeleteFiles: true})
+			if cleanupErr != nil {
+				log.Printf("[task] clean up task #%s after draft adoption failed: %v", t.ID, cleanupErr)
+			}
+			writeErr(w, 500, "failed to move uploaded files into the task workspace: "+err.Error())
+			return
+		}
 	}
 	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
 	// Task credentials (#3): rows land after the task row commits; a bad entry
