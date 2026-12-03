@@ -3,6 +3,8 @@ package agent
 import (
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
@@ -79,5 +81,16 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	}
 	if strings.Contains(noProxy, "traffic_search") {
 		t.Fatalf("worker without proxy must NOT inject trafficTool: %q", noProxy)
+	}
+}
+
+func TestWorkerTrafficBlockExplainsRequiredSandboxCaptureBoundary(t *testing.T) {
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	got := workerTrafficBlock(true)
+	for _, want := range []string{"Required-sandbox capture boundary", "per-task egress proxy", "No matching traffic", "do not retry traffic_search"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("required-sandbox traffic block missing %q: %s", want, got)
+		}
 	}
 }
