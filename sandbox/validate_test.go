@@ -23,6 +23,20 @@ func TestValidateEnvRefusesReservedNames(t *testing.T) {
 	}
 }
 
+func TestFilterPanelEnvDropsPanelCABundlePaths(t *testing.T) {
+	got := FilterPanelEnv([]string{
+		"SSL_CERT_FILE=/app/data/traffic/_ca/mitmproxy-ca-cert.pem",
+		"CURL_CA_BUNDLE=/app/data/traffic/_ca/mitmproxy-ca-cert.pem",
+		"REQUESTS_CA_BUNDLE=/app/data/traffic/_ca/mitmproxy-ca-cert.pem",
+		"GIT_SSL_CAINFO=/app/data/traffic/_ca/mitmproxy-ca-cert.pem",
+		"NODE_EXTRA_CA_CERTS=/app/data/traffic/_ca/mitmproxy-ca-cert.pem",
+		"NODE_USE_ENV_PROXY=1",
+	})
+	if len(got) != 1 || got["NODE_USE_ENV_PROXY"] != "1" {
+		t.Fatalf("FilterPanelEnv kept panel-only CA paths: %v", got)
+	}
+}
+
 func TestValidateExecRequestFiltersScopeEntries(t *testing.T) {
 	req := ExecRequest{Argv: []string{"true"},
 		ScopeDomains: []string{"example.com", "a.example,evil.example", "*.example.org", "a.example evil", "",
