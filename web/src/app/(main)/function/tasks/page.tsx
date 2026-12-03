@@ -144,20 +144,20 @@ import type {
 import { cn } from "@/lib/utils";
 import { useActiveCompanyID } from "@/stores/company/company-store";
 
-// UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
-// description, so re-uploads append under the same block instead of adding a new header.
-const UPLOAD_MARKER = "[Uploaded Files (Absolute Paths)]";
+// UPLOAD_MARKER labels the auto-appended block of task-shared upload paths inside
+// the description, so re-uploads append under the same block.
+const UPLOAD_MARKER = "[Uploaded Files (Task Workspace Paths)]";
 
-// appendUploads folds newly-uploaded files' ABSOLUTE paths into the description as a
-// Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
-// first upload adds the header, later uploads append bullets under it.
+// Drafts are adopted into tasks/<id>/main/uploads before agents launch. Every
+// worker starts in a sibling intent directory, so this relative path works both
+// on the panel and inside the /workspace sandbox mount.
 function appendUploads(desc: string, atts: ChatAttachment[]): string {
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path} (${formatBytes(a.size)})`).join("\n");
+  const bullets = atts.map((a) => `- ../main/${a.path} (${formatBytes(a.size)})`).join("\n");
   if (desc.includes(UPLOAD_MARKER)) {
     return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
   }
   const head = desc.trim() ? `${desc.replace(/\s*$/, "")}\n\n` : "";
-  return `${head}${UPLOAD_MARKER} worker can open them by path with Read/Bash:\n${bullets}\n`;
+  return `${head}${UPLOAD_MARKER} worker can open these task-shared files with Bash:\n${bullets}\n`;
 }
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
@@ -3244,7 +3244,8 @@ function CreateTaskSheet({
   // targets at all. "auto" sends nothing, so the backend keeps its default (on for scoped tasks, off otherwise).
   const [targetGateMode, setTargetGateMode] = React.useState<"auto" | "on" | "off">("auto");
   const [credentials, setCredentials] = React.useState<TaskCredentialInput[]>([]); // test accounts declared at creation (#3); an empty password = the agent registers that account and records it
-  // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
+  // Files are staged under drafts/<draftId>/uploads/ before task creation. The
+  // backend atomically adopts that directory into the task workspace.
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
   const draftIdRef = React.useRef<string>("");
@@ -3263,8 +3264,8 @@ function CreateTaskSheet({
       .catch(() => setCompanies([]));
   }, []);
 
-  // pickFiles uploads the chosen files into this draft's staging dir and appends their
-  // absolute paths to the description; the task's agents open them by path via Read/Bash.
+  // pickFiles uploads into this draft's staging dir and appends the future
+  // task-workspace paths to the description.
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
     // crypto.randomUUID is only available in secure contexts (https/localhost); degrade when accessed via IP+http.
@@ -3312,6 +3313,7 @@ function CreateTaskSheet({
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
+        draftId: uploadCount > 0 ? draftIdRef.current : undefined,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3424,7 +3426,7 @@ function CreateTaskSheet({
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
               />
-              {/* Upload files (multi-select): staged under drafts/, with absolute paths appended to the description above so the worker can open them with Read/Bash. */}
+              {/* Upload files are staged under drafts/ and adopted into the task workspace on creation. */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   ref={fileInputRef}
@@ -3446,13 +3448,13 @@ function CreateTaskSheet({
                 <span className="text-muted-foreground text-xs">
                   {uploadCount > 0
                     ? t(
-                        "{count} files uploaded; their absolute paths were appended to the end of the description (editable)",
+                        "{count} files uploaded; their task-workspace paths were appended to the description (editable)",
                         {
                           count: uploadCount,
                         },
                       )
                     : t(
-                        "Multi-select; after upload, absolute file paths are appended to the description for the worker to open with Read/Bash",
+                        "Multi-select; uploaded files are moved into the task workspace for every worker to open with Bash",
                       )}
                 </span>
               </div>

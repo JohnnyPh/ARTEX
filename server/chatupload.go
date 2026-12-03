@@ -151,6 +151,97 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
+// validateTaskDraftUploads verifies that a pre-task upload directory contains
+// only real regular files. Drafts are server-owned staging areas; a task adopts
+// the whole uploads directory before any of its agents are launched.
+func validateTaskDraftUploads(dataDir, draftID string) error {
+	if !safeChatID.MatchString(draftID) {
+		return errors.New("invalid draft id")
+	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return fmt.Errorf("open workspace root: %w", err)
+	}
+	defer root.Close()
+	return inspectTaskDraftUploads(root, filepath.Join("drafts", draftID, "uploads"))
+}
+
+func inspectTaskDraftUploads(root *os.Root, relDir string) error {
+	fi, err := root.Lstat(relDir)
+	if err != nil {
+		return fmt.Errorf("open draft uploads: %w", err)
+	}
+	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return errors.New("draft uploads is not a real directory")
+	}
+	dir, err := root.Open(relDir)
+	if err != nil {
+		return fmt.Errorf("open draft uploads: %w", err)
+	}
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
+	if err != nil {
+		return fmt.Errorf("read draft uploads: %w", err)
+	}
+	if len(entries) == 0 {
+		return errors.New("draft has no uploaded files")
+	}
+	for _, entry := range entries {
+		entryPath := filepath.Join(relDir, entry.Name())
+		entryInfo, err := root.Lstat(entryPath)
+		if err != nil {
+			return fmt.Errorf("inspect draft upload %q: %w", entry.Name(), err)
+		}
+		if !entryInfo.Mode().IsRegular() {
+			return fmt.Errorf("draft upload %q is not a regular file", entry.Name())
+		}
+	}
+	return nil
+}
+
+// adoptTaskDraftUploads atomically moves a validated draft's uploads into the
+// task's main run directory. The runner mounts the task directory at /workspace,
+// so every sandbox worker can read these files at ../main/uploads/<name> from its
+// per-intent working directory without exposing the rest of /app/data.
+func adoptTaskDraftUploads(dataDir, draftID string, taskID int64) error {
+	if !safeChatID.MatchString(draftID) || taskID <= 0 {
+		return errors.New("invalid draft or task id")
+	}
+	mainDir := agent.EnsureRunDir(dataDir, taskID, 0)
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return fmt.Errorf("open workspace root: %w", err)
+	}
+	defer root.Close()
+
+	sourceRel := filepath.Join("drafts", draftID, "uploads")
+	if err := inspectTaskDraftUploads(root, sourceRel); err != nil {
+		return err
+	}
+	mainRel, err := filepath.Rel(dataDir, mainDir)
+	if err != nil || !filepath.IsLocal(mainRel) || mainRel == "." {
+		return errors.New("invalid task run directory")
+	}
+	mainInfo, err := root.Lstat(mainRel)
+	if err != nil || !mainInfo.IsDir() || mainInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("task run directory is not a real directory")
+	}
+	destinationRel := filepath.Join(mainRel, "uploads")
+	if _, err := root.Lstat(destinationRel); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return errors.New("task uploads directory already exists")
+		}
+		return fmt.Errorf("inspect task uploads destination: %w", err)
+	}
+	if err := root.Rename(sourceRel, destinationRel); err != nil {
+		return fmt.Errorf("move draft uploads into task workspace: %w", err)
+	}
+	// The parent is empty after a normal adoption. A failed best-effort removal is
+	// harmless: no uploaded file remains there and the normal GC can remove it.
+	_ = root.Remove(filepath.Join("drafts", draftID))
+	return nil
+}
+
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
 // so re-uploading the same filename never clobbers a prior attachment.
 func uniqueUploadPath(dir, name string) (string, error) {
