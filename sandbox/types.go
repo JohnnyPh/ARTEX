@@ -17,8 +17,10 @@ const (
 	EnvRunnerToken   = "ARTEX_RUNNER_TOKEN"
 	EnvWorkerImage   = "ARTEX_WORKER_IMAGE"
 	EnvProxyImage    = "ARTEX_EGRESS_PROXY_IMAGE"
+	EnvRecorderImage = "ARTEX_RECORDER_IMAGE"
 	EnvWorkspaceRoot = "ARTEX_WORKSPACE_ROOT"
 	EnvAuditRoot     = "ARTEX_AUDIT_ROOT"
+	EnvTrafficRoot   = "ARTEX_TRAFFIC_ROOT"
 	EnvTaskNetPrefix = "ARTEX_TASK_NET_PREFIX"
 	EnvEgressNet     = "ARTEX_EGRESS_NET"
 	EnvRunnerBackend = "ARTEX_RUNNER_BACKEND"
@@ -30,13 +32,16 @@ const (
 	DefaultRunnerAddr    = ":8789"
 	DefaultWorkerImage   = "artex-worker:local"
 	DefaultProxyImage    = "artex-egress-proxy:local"
+	DefaultRecorderImage = "artex-recorder:local"
 	DefaultWorkspaceRoot = "/app/data/tasks"
 	DefaultAuditRoot     = "/app/data/egress-audit"
+	DefaultTrafficRoot   = "/app/data/traffic"
 	DefaultTaskNetPrefix = "artex-task-"
 	DefaultEgressNet     = "egress-net"
 
-	DefaultProxyPort = 3128
-	DefaultSocksPort = 1080
+	DefaultProxyPort    = 3128
+	DefaultSocksPort    = 1080
+	DefaultRecorderPort = 3129
 
 	DefaultTimeoutMS = 600000
 	MaxTimeoutMS     = 3600000
@@ -47,9 +52,10 @@ const (
 	LabelComponent = "artex.component"
 	LabelManagedBy = "artex.managed_by"
 
-	ComponentWorker = "worker"
-	ComponentProxy  = "egress-proxy"
-	ManagedByRunner = "artex-runner"
+	ComponentWorker   = "worker"
+	ComponentProxy    = "egress-proxy"
+	ComponentRecorder = "recorder"
+	ManagedByRunner   = "artex-runner"
 
 	WorkerUID = 10001
 	WorkerGID = 10001
@@ -71,12 +77,13 @@ var (
 
 // ExecRequest is the request body for POST /v1/tasks/{id}/exec.
 type ExecRequest struct {
-	Argv         []string          `json:"argv"`
-	Workdir      string            `json:"workdir,omitempty"`
-	TimeoutMS    int               `json:"timeout_ms,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	ScopeDomains []string          `json:"scope_domains,omitempty"`
-	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
+	Argv          []string          `json:"argv"`
+	Workdir       string            `json:"workdir,omitempty"`
+	TimeoutMS     int               `json:"timeout_ms,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	ScopeDomains  []string          `json:"scope_domains,omitempty"`
+	ScopeCIDRs    []string          `json:"scope_cidrs,omitempty"`
+	RecordTraffic bool              `json:"record_traffic,omitempty"`
 
 	// droppedScope holds the scope entries ValidateExecRequest dropped as
 	// invalid, for the runner's log.

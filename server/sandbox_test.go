@@ -62,6 +62,10 @@ func (c *stubSandboxClient) Delete(_ context.Context, taskID string) (sandbox.De
 func TestSandboxRequiredRoutesBashAndPausesWhenRunnerDown(t *testing.T) {
 	prev := agent.CurrentSandboxExecutor()
 	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
+	previousCapture := agent.TrafficCaptureEnabled()
+	t.Cleanup(func() { agent.SetTrafficCaptureEnabled(previousCapture) })
+	t.Setenv("ARTEX_SANDBOX_RECORDER_ENABLED", "true")
+	agent.SetTrafficCaptureEnabled(func() bool { return true })
 
 	stub := &stubSandboxClient{
 		health:   sandbox.HealthResponse{OK: true, Docker: true},
@@ -88,17 +92,24 @@ func TestSandboxRequiredRoutesBashAndPausesWhenRunnerDown(t *testing.T) {
 	if len(stub.execs) != 1 || stub.execs[0].Workdir != "/workspace/i1" {
 		t.Fatalf("unexpected runner request: %+v", stub.execs)
 	}
+	if !stub.execs[0].RecordTraffic {
+		t.Fatal("capture-on sandbox request did not enable the per-task recorder")
+	}
 	if _, leaked := stub.execs[0].Env["ARTEX_SECRET_KEY"]; leaked {
 		t.Fatalf("ARTEX_SECRET_KEY leaked into runner env: %+v", stub.execs[0].Env)
 	}
 
 	// Simulate runner down -> must fail closed and trigger pause callback (no local fallback).
+	agent.SetTrafficCaptureEnabled(func() bool { return false })
 	stub.execErr = sandbox.ErrRunnerUnavailable
 	if _, err := agent.ExecInSandbox(ctx, []string{"bash", "-c", "id"}, "", 30000, nil); !errors.Is(err, sandbox.ErrRunnerUnavailable) {
 		t.Fatalf("expected ErrRunnerUnavailable, got %v", err)
 	}
 	if pausedTask != "77" {
 		t.Fatalf("pausedTask = %q, want 77", pausedTask)
+	}
+	if len(stub.execs) != 2 || stub.execs[1].RecordTraffic {
+		t.Fatalf("capture-off request unexpectedly enabled recording: %+v", stub.execs)
 	}
 }
 

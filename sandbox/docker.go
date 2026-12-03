@@ -26,10 +26,14 @@ type DockerConfig struct {
 	SocketPath        string // default /var/run/docker.sock
 	WorkerImage       string // default artex-worker:local
 	ProxyImage        string // default artex-egress-proxy:local
+	RecorderImage     string // default artex-recorder:local
+	RecorderEnabled   bool   // off by default; worker HTTP(S) goes through a per-task recorder when on
 	WorkspaceRoot     string // panel/runner path, default /app/data/tasks
 	HostWorkspaceRoot string // host path used in Docker bind mounts (defaults to WorkspaceRoot)
 	AuditRoot         string // proxy-only egress audit log dir (never mounted into worker)
 	HostAuditRoot     string // host path used in Docker bind mounts for AuditRoot
+	TrafficRoot       string // panel traffic store path, default /app/data/traffic
+	HostTrafficRoot   string // host path bind-mounted into recorder containers
 	TaskNetPrefix     string // default artex-task-
 	EgressNet         string // default egress-net
 	// TaskDNS overrides the DNS servers of the egress proxy. The worker does
@@ -42,11 +46,12 @@ type DockerConfig struct {
 }
 
 type taskContainers struct {
-	taskID    string
-	workerID  string
-	proxyID   string
-	netName   string
-	scopeHash string
+	taskID     string
+	workerID   string
+	proxyID    string
+	recorderID string
+	netName    string
+	scopeHash  string
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -85,6 +90,9 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	if cfg.ProxyImage == "" {
 		cfg.ProxyImage = DefaultProxyImage
 	}
+	if cfg.RecorderImage == "" {
+		cfg.RecorderImage = DefaultRecorderImage
+	}
 	if cfg.WorkspaceRoot == "" {
 		cfg.WorkspaceRoot = DefaultWorkspaceRoot
 	}
@@ -96,6 +104,9 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	}
 	if cfg.HostAuditRoot == "" {
 		cfg.HostAuditRoot = cfg.AuditRoot
+	}
+	if cfg.TrafficRoot == "" {
+		cfg.TrafficRoot = DefaultTrafficRoot
 	}
 	if cfg.TaskNetPrefix == "" {
 		cfg.TaskNetPrefix = DefaultTaskNetPrefix
@@ -204,6 +215,8 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.workerID = c.ID
 		case ComponentProxy:
 			tc.proxyID = c.ID
+		case ComponentRecorder:
+			tc.recorderID = c.ID
 		}
 	}
 	return len(b.tasks), nil
@@ -330,6 +343,53 @@ func (b *DockerBackend) startContainer(ctx context.Context, id string) error {
 		return fmt.Errorf("start container %s: HTTP %d: %s", id, resp.StatusCode, string(raw))
 	}
 	return nil
+}
+
+func (b *DockerBackend) waitContainerHealthy(ctx context.Context, id string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			return fmt.Errorf("inspect container health: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var info struct {
+			State struct {
+				Running bool `json:"Running"`
+				Health  *struct {
+					Status string `json:"Status"`
+				} `json:"Health"`
+			} `json:"State"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&info)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		if !info.State.Running {
+			return errors.New("container stopped before becoming healthy")
+		}
+		if info.State.Health != nil {
+			switch info.State.Health.Status {
+			case "healthy":
+				return nil
+			case "unhealthy":
+				return errors.New("container reported unhealthy")
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("container health check timed out")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // A create that fails with 409 is usually an artifact of daemon contention:
@@ -585,6 +645,20 @@ func (b *DockerBackend) hostAuditDir(ctx context.Context, taskID string) string 
 	return filepath.Join(b.resolveHostAuditRoot(ctx), taskID)
 }
 
+func (b *DockerBackend) hostTrafficRoot(ctx context.Context) string {
+	if strings.TrimSpace(b.cfg.HostTrafficRoot) != "" {
+		return b.cfg.HostTrafficRoot
+	}
+	// Bind deployments normally place tasks/ and traffic/ beside each other.
+	// An explicit ARTEX_HOST_TRAFFIC_ROOT remains available for named volumes
+	// and any layout where that relationship does not hold.
+	return filepath.Join(filepath.Dir(b.resolveHostWorkspaceRoot(ctx)), "traffic")
+}
+
+func (b *DockerBackend) hostRecorderCA(ctx context.Context) string {
+	return filepath.Join(b.hostTrafficRoot(ctx), "_ca", "mitmproxy-ca-cert.pem")
+}
+
 func (b *DockerBackend) localAuditDir(taskID string) string {
 	return filepath.Join(b.cfg.AuditRoot, taskID)
 }
@@ -597,7 +671,7 @@ func scopeFingerprint(domains, cidrs []string) string {
 	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string) (*taskContainers, error) {
+func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic bool) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
@@ -618,8 +692,11 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	netName := b.cfg.TaskNetPrefix + taskID
 	tc.netName = netName
 	proxyName := "artex-egress-" + taskID
+	recorderName := "artex-rec-" + taskID
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+	scopeChanged := tc.scopeHash != sh
+	recorderEnabled := b.cfg.RecorderEnabled && recordTraffic
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
@@ -627,7 +704,15 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 			b.removeContainer(ctx, tc.proxyID)
 			tc.proxyID = ""
 		}
-		if proxyOK {
+		recorderOK := !recorderEnabled && tc.recorderID == ""
+		if recorderEnabled {
+			recorderOK = tc.recorderID != "" && b.startContainer(ctx, tc.recorderID) == nil && b.waitContainerHealthy(ctx, tc.recorderID, 20*time.Second) == nil
+			if !recorderOK && tc.recorderID != "" {
+				_ = b.removeContainer(ctx, tc.recorderID)
+				tc.recorderID = ""
+			}
+		}
+		if proxyOK && recorderOK {
 			if err := b.ensureWorkerStarted(ctx, tc); err != nil {
 				return nil, err
 			}
@@ -661,7 +746,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	}
 
 	// Recreate proxy if missing or scope changed.
-	if tc.proxyID == "" || tc.scopeHash != sh {
+	if tc.proxyID == "" || scopeChanged {
 		b.removeContainer(ctx, proxyName)
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
@@ -711,6 +796,78 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		tc.scopeHash = sh
 	}
 
+	workerNeedsRecreate := false
+	if recorderEnabled {
+		// A recovered recorder has no in-memory configuration fingerprint.
+		// Recreate it together with a reconciled proxy so image/upstream/CA
+		// changes cannot leave a healthy but stale sidecar in service.
+		if scopeChanged && tc.recorderID != "" {
+			if err := b.removeContainer(ctx, tc.recorderID); err != nil {
+				return nil, err
+			}
+			tc.recorderID = ""
+		}
+		if tc.recorderID == "" {
+			recorderSpec := map[string]any{
+				"Image": b.cfg.RecorderImage,
+				"Env": []string{
+					"ARTEX_TASK_ID=" + taskID,
+					fmt.Sprintf("ARTEX_RECORDER_ADDR=:%d", DefaultRecorderPort),
+					"ARTEX_RECORDER_DIR=/traffic",
+					fmt.Sprintf("ARTEX_RECORDER_UPSTREAM=http://%s:%d", proxyName, DefaultProxyPort),
+				},
+				"Labels": map[string]string{
+					LabelTask:      taskID,
+					LabelComponent: ComponentRecorder,
+					LabelManagedBy: ManagedByRunner,
+				},
+				"Healthcheck": map[string]any{
+					"Test":     []string{"CMD", "/usr/local/bin/artex-recorder", "health", fmt.Sprintf("127.0.0.1:%d", DefaultRecorderPort)},
+					"Interval": int64(time.Second),
+					"Timeout":  int64(2 * time.Second),
+					"Retries":  20,
+				},
+				"HostConfig": map[string]any{
+					"ReadonlyRootfs": true,
+					"CapDrop":        []string{"ALL"},
+					"SecurityOpt":    []string{"no-new-privileges:true"},
+					"PidsLimit":      int64(128),
+					"Memory":         int64(512 << 20),
+					"NanoCpus":       int64(1_000_000_000),
+					"NetworkMode":    netName,
+					"Binds":          []string{b.hostTrafficRoot(ctx) + ":/traffic:rw"},
+				},
+			}
+			b.removeContainer(ctx, recorderName)
+			rid, err := b.createContainer(ctx, recorderName, recorderSpec)
+			if err != nil {
+				return nil, err
+			}
+			if err := b.startContainer(ctx, rid); err != nil {
+				b.removeContainer(ctx, rid)
+				return nil, err
+			}
+			if err := b.waitContainerHealthy(ctx, rid, 20*time.Second); err != nil {
+				b.removeContainer(ctx, rid)
+				return nil, fmt.Errorf("start task recorder: %w", err)
+			}
+			tc.recorderID = rid
+			workerNeedsRecreate = tc.workerID != ""
+		}
+	} else if tc.recorderID != "" {
+		if err := b.removeContainer(ctx, tc.recorderID); err != nil {
+			return nil, err
+		}
+		tc.recorderID = ""
+		workerNeedsRecreate = tc.workerID != ""
+	}
+	if workerNeedsRecreate {
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+	}
+
 	// Recover does not know the proxy's scope. After reconciling the proxy,
 	// start any tracked worker before reusing it, including workers found stopped
 	// after a Docker restart.
@@ -722,26 +879,42 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	if tc.workerID == "" {
 		b.removeContainer(ctx, workerName)
 		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
+		if recorderEnabled {
+			proxyURL = fmt.Sprintf("http://%s:%d", recorderName, DefaultRecorderPort)
+		}
 		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
+		workerEnv := []string{
+			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"HOME=/home/exec",
+			"LANG=C.UTF-8",
+			"TERM=xterm",
+			"HTTP_PROXY=" + proxyURL,
+			"HTTPS_PROXY=" + proxyURL,
+			"ALL_PROXY=" + socksURL,
+			"NO_PROXY=localhost,127.0.0.1",
+			"http_proxy=" + proxyURL,
+			"https_proxy=" + proxyURL,
+			"all_proxy=" + socksURL,
+			"no_proxy=localhost,127.0.0.1",
+		}
+		workerBinds := []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"}
+		if recorderEnabled {
+			const recorderCA = "/etc/artex-recorder/ca.pem"
+			workerEnv = append(workerEnv,
+				"SSL_CERT_FILE="+recorderCA,
+				"CURL_CA_BUNDLE="+recorderCA,
+				"REQUESTS_CA_BUNDLE="+recorderCA,
+				"GIT_SSL_CAINFO="+recorderCA,
+				"NODE_EXTRA_CA_CERTS="+recorderCA,
+			)
+			workerBinds = append(workerBinds, b.hostRecorderCA(ctx)+":"+recorderCA+":ro")
+		}
 		workerSpec := map[string]any{
 			"Image":      b.cfg.WorkerImage,
 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
 			"User":       fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
 			"WorkingDir": "/workspace",
-			"Env": []string{
-				"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-				"HOME=/home/exec",
-				"LANG=C.UTF-8",
-				"TERM=xterm",
-				"HTTP_PROXY=" + proxyURL,
-				"HTTPS_PROXY=" + proxyURL,
-				"ALL_PROXY=" + socksURL,
-				"NO_PROXY=localhost,127.0.0.1",
-				"http_proxy=" + proxyURL,
-				"https_proxy=" + proxyURL,
-				"all_proxy=" + socksURL,
-				"no_proxy=localhost,127.0.0.1",
-			},
+			"Env":        workerEnv,
 			"Labels": map[string]string{
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
@@ -758,7 +931,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 					"/tmp":       "rw,noexec,nosuid,size=512m",
 					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
-				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+				"Binds":       workerBinds,
 				"NetworkMode": netName,
 			},
 		}
@@ -795,7 +968,7 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs)
+	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic)
 	if err != nil {
 		return ExecResponse{}, err
 	}
@@ -1071,6 +1244,11 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	b.clearWorkerID(tc, workerID)
 
 	var errs []error
+	if err := b.removeContainer(cctx, tc.recorderID); err != nil {
+		errs = append(errs, err)
+	} else {
+		tc.recorderID = ""
+	}
 	if err := b.removeContainer(cctx, tc.proxyID); err != nil {
 		errs = append(errs, err)
 	} else {

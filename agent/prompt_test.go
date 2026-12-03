@@ -85,6 +85,7 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 }
 
 func TestWorkerTrafficBlockExplainsRequiredSandboxCaptureBoundary(t *testing.T) {
+	t.Setenv("ARTEX_SANDBOX_RECORDER_ENABLED", "0")
 	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
 	t.Cleanup(func() { SetSandboxExecutor(nil) })
 	got := workerTrafficBlock(true)
@@ -92,5 +93,15 @@ func TestWorkerTrafficBlockExplainsRequiredSandboxCaptureBoundary(t *testing.T) 
 		if !strings.Contains(got, want) {
 			t.Errorf("required-sandbox traffic block missing %q: %s", want, got)
 		}
+	}
+}
+
+func TestWorkerTrafficBlockReportsPerTaskRecorder(t *testing.T) {
+	t.Setenv("ARTEX_SANDBOX_RECORDER_ENABLED", "1")
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	got := workerTrafficBlock(true)
+	if !strings.Contains(got, "Per-task recorder enabled") || !strings.Contains(got, "appears in traffic_search") || strings.Contains(got, "do not appear in traffic_search") {
+		t.Fatalf("recorder-enabled traffic block is inaccurate: %s", got)
 	}
 }

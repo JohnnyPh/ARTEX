@@ -238,12 +238,15 @@ const TrafficGetDescription = "Fetch the raw request/response of one captured tr
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	dir  string
+	addr string
+	db   *sql.DB
+	// idPrefix makes exchange IDs unique when several recorder processes write
+	// the same SQLite store. Empty preserves the panel recorder's legacy IDs.
+	idPrefix string
+	wmu      sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	seq      atomic.Int64
+	proxy    *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -588,6 +591,23 @@ func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
 }
 
+// SetIDPrefix namespaces IDs written by this recorder. It must be set before
+// Start; callers use a code-owned task id, never target-controlled text.
+func (t *Traffic) SetIDPrefix(prefix string) error {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		t.idPrefix = ""
+		return nil
+	}
+	for _, r := range prefix {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' && r != '.' {
+			return fmt.Errorf("invalid traffic id prefix %q", prefix)
+		}
+	}
+	t.idPrefix = prefix
+	return nil
+}
+
 // Start runs the proxy (blocking); run in a goroutine.
 func (t *Traffic) Start() error { return t.proxy.Start() }
 
@@ -897,7 +917,11 @@ func appliedRules(lines []rewrite.TraceLine) (bool, []int64) {
 // newExchangeID names a recorded exchange: unix seconds plus a rolling sequence.
 func (t *Traffic) newExchangeID(now time.Time) string {
 	n := t.seq.Add(1)
-	return fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	if t.idPrefix != "" {
+		return t.idPrefix + "-" + id
+	}
+	return id
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
