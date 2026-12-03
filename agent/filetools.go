@@ -71,20 +71,24 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 	if tc != nil {
 		dir = tc.WorkingDir
 	}
+	// Resolve and open the already-confined run directory while the server still
+	// has its own identity. A hardened deployment may make the data root
+	// traverse-only (0710) for the executor: the executor can reach its known run
+	// directory but cannot open/list /app/data itself. All model-selected paths
+	// and every read/write below this descriptor still run as the executor.
+	w, openErr := openWorkRoot(t.base, dir)
+	if openErr != nil {
+		return actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), openErr)), nil
+	}
+	defer w.Close()
 	var (
 		res     actool.Result
 		err     error
 		capture bool
 	)
-	// Every file system access of the call, from opening the working directory on,
-	// runs as the executor when the privilege drop is active (filetools_identity.go).
+	// Every model-selected file system access runs as the executor when the
+	// privilege drop is active (filetools_identity.go).
 	idErr := RunAsFileToolIdentity(func() {
-		w, oerr := openWorkRoot(t.base, dir)
-		if oerr != nil {
-			res = actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), oerr))
-			return
-		}
-		defer w.Close()
 		res, err = t.run(w, in, tc)
 		capture = w.captured
 	})
@@ -180,17 +184,42 @@ func (w *workRoot) rel(p string) (string, error) {
 		return ".", nil
 	}
 	if filepath.IsAbs(p) {
-		r, err := filepath.Rel(w.dir, filepath.Clean(p))
-		if err != nil {
-			return "", errOutsideWorkDir
+		// In required-sandbox mode the prompt-visible absolute path is
+		// /workspace/<run-leaf>, while file tools execute in the panel against
+		// /app/data/tasks/<task>/<run-leaf>. Accept that exact alias and map it
+		// back into this already-confined root; another run leaf stays outside.
+		if r, ok := containerFileToolRel(w.dir, p); ok {
+			p = r
+		} else {
+			r, err := filepath.Rel(w.dir, filepath.Clean(p))
+			if err != nil {
+				return "", errOutsideWorkDir
+			}
+			p = r
 		}
-		p = r
 	}
 	p = filepath.Clean(p)
 	if !filepath.IsLocal(p) {
 		return "", errOutsideWorkDir
 	}
 	return p, nil
+}
+
+// containerFileToolRel maps the sandbox-visible absolute work directory onto the
+// file tool's panel-side run directory. It never maps /workspace itself or a
+// sibling run directory, so confinement remains the run leaf rather than the
+// whole task mount.
+func containerFileToolRel(workDir, p string) (string, bool) {
+	clean := path.Clean(filepath.ToSlash(p))
+	prefix := path.Join("/workspace", filepath.Base(workDir))
+	if clean == prefix {
+		return ".", true
+	}
+	rel, ok := strings.CutPrefix(clean, prefix+"/")
+	if !ok || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return "", false
+	}
+	return filepath.FromSlash(rel), true
 }
 
 // refuse answers a path outside the working directory.
