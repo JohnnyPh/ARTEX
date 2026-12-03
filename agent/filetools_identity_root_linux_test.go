@@ -139,6 +139,32 @@ func TestFileToolsRunAsExecutorAsRoot(t *testing.T) {
 	}
 }
 
+// Hardened deployments may grant the executor search permission on the data root
+// without read/list permission (0710). The server can still open the code-selected
+// run root, while all model-selected file operations below it retain executor
+// permissions and cannot read a root-only file.
+func TestFileToolsWithTraverseOnlyDataRootAsRoot(t *testing.T) {
+	f := newFileIdentityFixture(t)
+	if err := os.Chown(f.base, 0, testExecID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f.base, 0o710); err != nil {
+		t.Fatal(err)
+	}
+	SetFileToolIdentity(&FileToolIdentity{UID: testExecID, GID: testExecID})
+
+	if res := f.call(t, "Read", map[string]any{"file_path": "shared.txt"}); res.IsError || !strings.Contains(res.Flatten(), "hello shared") {
+		t.Fatalf("Read through traverse-only data root: %s", res.Flatten())
+	}
+	containerPath := "/workspace/main/made-through-alias.txt"
+	if res := f.call(t, "Write", map[string]any{"file_path": containerPath, "content": "ok\n"}); res.IsError {
+		t.Fatalf("Write through sandbox alias and traverse-only data root: %s", res.Flatten())
+	}
+	if res := f.call(t, "Read", map[string]any{"file_path": "root-only.txt"}); !res.IsError || strings.Contains(res.Flatten(), confinedSecret) {
+		t.Fatalf("root-only file became readable: error=%v %s", res.IsError, res.Flatten())
+	}
+}
+
 // The ingest tools open the agent's file the same way.
 func TestIngestOpenRunsAsExecutorAsRoot(t *testing.T) {
 	f := newFileIdentityFixture(t)

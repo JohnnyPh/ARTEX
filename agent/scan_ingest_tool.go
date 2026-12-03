@@ -118,15 +118,15 @@ func openScanOutputInBase(base, dir, path string) (f *os.File, err error) {
 	if strings.TrimSpace(base) == "" {
 		return openScanOutput(dir, path)
 	}
-	// The open runs as the executor when the privilege drop is active
-	// (filetools_identity.go); the descriptor is then read by the server.
+	w, err := openWorkRoot(base, dir)
+	if err != nil {
+		return nil, err
+	}
+	defer w.Close()
+	// The model-selected file open runs as the executor; the descriptor is then
+	// read by the server. The confined root was opened before the identity drop
+	// so a traverse-only data root does not disable ingest tools.
 	idErr := RunAsFileToolIdentity(func() {
-		w, oerr := openWorkRoot(base, dir)
-		if oerr != nil {
-			err = oerr
-			return
-		}
-		defer w.Close()
 		f, err = openScanOutputFromWorkRoot(w, path)
 	})
 	if idErr != nil {
