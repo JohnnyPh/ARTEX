@@ -60,9 +60,15 @@ func openBbotOutput(base, dir, p string) (f *os.File, err error) {
 	if strings.TrimSpace(base) == "" {
 		return nil, errors.New("no data directory for this run")
 	}
-	// The open runs as the executor when the privilege drop is active
-	// (filetools_identity.go); the descriptor is then read by the server.
-	if idErr := RunAsFileToolIdentity(func() { f, err = openBbotOutputIn(base, dir, p) }); idErr != nil {
+	w, err := openWorkRoot(base, dir)
+	if err != nil {
+		return nil, err
+	}
+	defer w.Close()
+	// The model-selected file open runs as the executor; the descriptor is then
+	// read by the server. Opening the confined run root first also supports a
+	// traverse-only data root (see confinedFileTool.Call).
+	if idErr := RunAsFileToolIdentity(func() { f, err = openBbotOutputFromWorkRoot(w, p) }); idErr != nil {
 		return nil, idErr
 	}
 	return f, err
@@ -74,6 +80,10 @@ func openBbotOutputIn(base, dir, p string) (*os.File, error) {
 		return nil, err
 	}
 	defer w.Close() // a file opened in the root stays open
+	return openBbotOutputFromWorkRoot(w, p)
+}
+
+func openBbotOutputFromWorkRoot(w *workRoot, p string) (*os.File, error) {
 	rel, err := w.rel(p)
 	if err != nil {
 		return nil, fmt.Errorf("%s is %w %s", p, err, w.dir)

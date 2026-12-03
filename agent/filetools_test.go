@@ -198,6 +198,11 @@ func TestConfinedFileToolsWorkInside(t *testing.T) {
 	ok("Read", map[string]any{"file_path": "lnin"}, "hello") // a symlink that stays inside
 	ok("Write", map[string]any{"file_path": "sub/dir/new.txt", "content": "alpha beta\n"}, "Created")
 	ok("Write", map[string]any{"file_path": filepath.Join(f.work, "sub", "dir", "new.txt"), "content": "alpha beta\n"}, "Overwrote")
+	ok("Write", map[string]any{"file_path": "/workspace/s1/sub/dir/container.txt", "content": "sandbox alias\n"}, "Created")
+	ok("Read", map[string]any{"file_path": "/workspace/s1/sub/dir/container.txt"}, "sandbox alias")
+	if res := f.call(t, "Read", map[string]any{"file_path": "/workspace/other/in.txt"}); !res.IsError {
+		t.Fatalf("a sibling sandbox work directory was accepted: %s", res.Flatten())
+	}
 	ok("Edit", map[string]any{"file_path": "sub/dir/new.txt", "old_string": "alpha", "new_string": "gamma"}, "1 replacement")
 	ok("MultiEdit", map[string]any{"file_path": "sub/dir/new.txt", "edits": []any{
 		map[string]any{"old_string": "gamma", "new_string": "delta"},
