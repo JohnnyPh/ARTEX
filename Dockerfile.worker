@@ -10,6 +10,31 @@ ARG TARGETOS=linux
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
+# Keep these pins in sync with the panel toolbox in Dockerfile. Workers run
+# agent Bash commands, so baking wordlists without ffuf only changes the error
+# from "wordlist missing" to "ffuf: command not found".
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS ffuf-build
+ARG TARGETARCH
+ARG FFUF_VERSION=v2.3.0
+ARG FFUF_SHA256_AMD64=b2a3c725fcb9da175159682f54d6e9149f2905b00d84d155e7efc5d599975ceb
+ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa22ae4e8
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) arch=amd64; want="$FFUF_SHA256_AMD64" ;; \
+      arm64) arch=arm64; want="$FFUF_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    asset="ffuf_${FFUF_VERSION#v}_linux_${arch}.tar.gz"; \
+    curl -fsSL "https://github.com/ffuf/ffuf/releases/download/$FFUF_VERSION/$asset" -o "/tmp/$asset"; \
+    got="$(sha256sum "/tmp/$asset" | cut -d' ' -f1)"; \
+    test "$got" = "$want"; \
+    mkdir -p /out /tmp/ffuf; \
+    tar -xzf "/tmp/$asset" -C /tmp/ffuf; \
+    install -m 0755 /tmp/ffuf/ffuf /out/ffuf
+
 FROM debian:bookworm-slim
 RUN set -eux; \
     apt-get update; \
@@ -24,7 +49,9 @@ RUN set -eux; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
 COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
-RUN chmod 0755 /usr/local/bin/artex-exec-wrap
+COPY --from=ffuf-build /out/ffuf /usr/local/bin/ffuf
+RUN chmod 0755 /usr/local/bin/artex-exec-wrap /usr/local/bin/ffuf \
+    && ffuf -V >/dev/null
 
 # Bundled ffuf wordlists: the agent runs in this image, not in the panel.
 COPY wordlists/ /opt/wordlists/
