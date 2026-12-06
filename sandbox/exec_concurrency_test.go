@@ -138,6 +138,94 @@ func waitSignal(t *testing.T, ctx context.Context, signal <-chan struct{}) {
 	}
 }
 
+// A dynamic scope refresh replaces the task's shared egress proxy. It must
+// wait for commands already using that proxy; ordinary same-scope commands
+// still use the read side of the gate and remain concurrent.
+func TestScopeRefreshWaitsForInflightExec(t *testing.T) {
+	holdStarted := make(chan struct{})
+	releaseHold := make(chan struct{})
+	proxyDelete := make(chan struct{})
+	var startedOnce sync.Once
+	var deletedOnce sync.Once
+	f := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodGet && p == "/networks/artex-task-31":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Internal": true,
+				"Labels":   map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "31"},
+			})
+		case r.Method == http.MethodGet && p == "/networks/egress-net":
+			_, _ = w.Write([]byte("{}"))
+		case r.Method == http.MethodDelete && p == "/containers/artex-egress-31":
+			deletedOnce.Do(func() { close(proxyDelete) })
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && p == "/containers/create" && r.URL.Query().Get("name") == "artex-egress-31":
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "proxy-new"})
+		case r.Method == http.MethodPost && p == "/networks/egress-net/connect":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/containers/") && strings.HasSuffix(p, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && p == "/containers/worker-31/exec":
+			var spec struct{ Cmd []string }
+			if err := json.NewDecoder(r.Body).Decode(&spec); err != nil || len(spec.Cmd) == 0 {
+				http.Error(w, "missing command", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": spec.Cmd[len(spec.Cmd)-1]})
+		case p == "/exec/hold/start":
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			startedOnce.Do(func() { close(holdStarted) })
+			select {
+			case <-releaseHold:
+			case <-r.Context().Done():
+			}
+		case p == "/exec/refresh/start":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && (p == "/exec/hold/json" || p == "/exec/refresh/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ExitCode": 0, "Running": false})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	b := newFakeDockerBackend(t, f)
+	tc := seedTask(b, "31", "worker-31", "proxy-31", "artex-task-31")
+	tc.scopeHash = scopeFingerprint(nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	holdDone := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx, "31", ExecRequest{Argv: []string{"hold"}, TimeoutMS: 1000})
+		holdDone <- err
+	}()
+	waitSignal(t, ctx, holdStarted)
+
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx, "31", ExecRequest{Argv: []string{"refresh"}, TimeoutMS: 1000, ScopeDomains: []string{"example.com"}})
+		refreshDone <- err
+	}()
+	select {
+	case <-proxyDelete:
+		t.Fatal("scope refresh deleted the shared proxy while a command was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseHold)
+	waitSignal(t, ctx, proxyDelete)
+	for name, done := range map[string]<-chan error{"hold": holdDone, "refresh": refreshDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s exec: %v", name, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s exec did not finish", name)
+		}
+	}
+}
+
 // Delete must retain the lifecycle lock until resources and the map entry are
 // removed. An exec waiting behind it must not recreate the deleted task.
 func TestEnsureTaskDoesNotRecreateDuringDelete(t *testing.T) {

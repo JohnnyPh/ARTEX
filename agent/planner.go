@@ -681,8 +681,8 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert), // Bash subcommands go through the proxy + trust its CA by default
-		WorkingDir:            taskDir,                              // the main run directory <workDir>/tasks/<taskID>/main
+		BashEnv:               append(proxyEnv(p.proxyAddr, p.proxyCACert), taskEnv(taskID)), // Bash subcommands go through the proxy + trust its CA by default
+		WorkingDir:            taskDir,                                                       // the main run directory <workDir>/tasks/<taskID>/main
 		ToolOutputDir:         TaskToolOutputDir(p.workDir, taskID, taskDir),
 		MaxTurns:              p.turnCap(ctx), // 0 = unlimited; clamped by task turn budget and forced wrap-up cap
 		MaxDuration:           maxDur,         // 0=unlimited; with a deadline = time remaining until it
@@ -700,10 +700,6 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
-		// ARTEX_SANDBOX=required: Monitor would spawn the command locally on the
-		// panel host, outside the runner and the egress policy (see
-		// DisableBackgroundTasksInSandbox).
-		DisableBackgroundTasks: DisableBackgroundTasksInSandbox(),
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks

@@ -55,6 +55,11 @@ type taskContainers struct {
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
+	// execGate lets ordinary commands run concurrently while making a scope or
+	// recorder topology refresh wait until every in-flight command has finished.
+	// Without it, one worker can delete the shared proxy/recorder underneath a
+	// sibling worker that is still using it.
+	execGate sync.RWMutex
 }
 
 // cleanupTimeout bounds Docker calls that must still complete after the
@@ -396,11 +401,16 @@ func (b *DockerBackend) waitContainerHealthy(ctx context.Context, id string, tim
 // a prior create committed its container while the response never reached
 // this process (leaving the name held by a container we no longer track), or
 // the best-effort remove preceding the create did not take effect. Never
-// fail a task over a name this runner itself owns: adopt the holder when it
-// is provably the container being created, reclaim the name when it is ours
-// but outdated, and surface anything foreign.
+// fail a task over a name this runner itself owns: reclaim the name when the
+// holder is provably ours (remove by ID, recreate from the current spec) and
+// surface anything foreign. A matching holder is NEVER adopted: the inspect
+// does not compare the security-relevant container settings (privileged,
+// capabilities, network mode, mounts, user, DNS), so a holder that merely
+// matches labels, image and env may still differ in ways the runner cannot
+// see — recreating from the current spec is the only state the runner can
+// vouch for.
 var (
-	errReclaimName       = errors.New("container name held by an outdated runner-managed container")
+	errReclaimName       = errors.New("container name held by a runner-managed container")
 	errForeignNameHolder = errors.New("container name held by a container not managed by this runner")
 )
 
@@ -411,16 +421,13 @@ func (b *DockerBackend) createContainer(ctx context.Context, name string, spec m
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusConflict {
-		reclaimID, adoptErr := b.adoptContainerByName(ctx, name, spec)
-		if adoptErr == nil {
-			return reclaimID, nil
+		reclaimID, holdErr := b.reclaimNameHolder(ctx, name, spec)
+		if !errors.Is(holdErr, errReclaimName) {
+			return "", fmt.Errorf("create container %s: HTTP 409: %w", name, holdErr)
 		}
-		if !errors.Is(adoptErr, errReclaimName) {
-			return "", fmt.Errorf("create container %s: HTTP 409: %w", name, adoptErr)
-		}
-		// Ours but outdated (or gone between the create and the inspect):
-		// reclaim the name and retry the create exactly once. A second 409
-		// after a successful reclaim is reported, not retried further.
+		// Ours (or gone between the create and the inspect): reclaim the
+		// name and retry the create exactly once. A second 409 after a
+		// successful reclaim is reported, not retried further.
 		//
 		// reclaimID is the inspected holder's ID: the removal targets that
 		// container by ID, never the name, so a foreign container that
@@ -463,16 +470,20 @@ func (b *DockerBackend) createContainer(ctx context.Context, name string, spec m
 	return out.ID, nil
 }
 
-// adoptContainerByName resolves the holder of a conflicting container name.
-// It returns the holder's ID when the holder is provably the container the
-// caller was creating (runner trust labels, image, and env all match),
-// errReclaimName when the holder is runner-managed for the same task but
-// outdated (safe to remove by ID and recreate), and errForeignNameHolder when
-// the name belongs to anything this runner did not create (never removed).
-// On errReclaimName the ID is also returned when the holder was inspected, or
-// empty when it vanished (inspect 404: nothing holds the name, no remove is
-// needed before the recreate).
-func (b *DockerBackend) adoptContainerByName(ctx context.Context, name string, spec map[string]any) (string, error) {
+// reclaimNameHolder resolves the holder of a conflicting container name for
+// reclaim. It NEVER adopts an existing holder: the inspect does not compare
+// the security-relevant container settings (privileged, capabilities, network
+// mode, mounts, user, DNS), so a holder that merely matches labels, image and
+// env may still differ in ways the runner cannot see. The caller always
+// removes the holder by ID and recreates it from the current spec.
+//
+// It returns (holderID, errReclaimName) when the holder is runner-managed for
+// the same task/component (safe to remove by ID and recreate), ("",
+// errReclaimName) when the holder vanished (inspect 404: nothing holds the
+// name, no remove is needed before the recreate), and errForeignNameHolder
+// when the name belongs to anything this runner cannot prove it created
+// (never removed).
+func (b *DockerBackend) reclaimNameHolder(ctx context.Context, name string, spec map[string]any) (string, error) {
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil)
 	if err != nil {
 		return "", fmt.Errorf("inspect conflicting container %s: %w", name, err)
@@ -492,8 +503,6 @@ func (b *DockerBackend) adoptContainerByName(ctx context.Context, name string, s
 	var info struct {
 		ID     string `json:"Id"`
 		Config struct {
-			Image  string            `json:"Image"`
-			Env    []string          `json:"Env"`
 			Labels map[string]string `json:"Labels"`
 		} `json:"Config"`
 	}
@@ -504,63 +513,22 @@ func (b *DockerBackend) adoptContainerByName(ctx context.Context, name string, s
 		return "", fmt.Errorf("%w (labels %v)", errForeignNameHolder, info.Config.Labels)
 	}
 	// A runner-managed holder for a different task or component belongs to
-	// that task: refuse to adopt or remove it under this name.
-	specLabels, _ := spec["Labels"].(map[string]string)
+	// that task: refuse to remove it under this name. A spec without labels,
+	// or with labels of an unexpected type, cannot prove same-task ownership
+	// either — refuse rather than fall back to the managed-by label alone.
+	specLabels, ok := spec["Labels"].(map[string]string)
+	if !ok {
+		return "", fmt.Errorf("%w (spec labels missing or invalid)", errForeignNameHolder)
+	}
 	for k, v := range specLabels {
 		if info.Config.Labels[k] != v {
 			return "", fmt.Errorf("%w (labels %v)", errForeignNameHolder, info.Config.Labels)
 		}
 	}
-	specImage, _ := spec["Image"].(string)
-	if specImage == "" || specImage != info.Config.Image {
-		return info.ID, errReclaimName
-	}
-	specEnv, _ := spec["Env"].([]string)
-	if len(specEnv) == 0 {
-		// Nothing to verify against: prefer recreating over adopting blindly.
-		return info.ID, errReclaimName
-	}
-	// Compare every ARTEX_* key for equality, not just the spec's subset: a
-	// spec that REMOVES an ARTEX_* value (e.g. ARTEX_DENY_RULES or
-	// ARTEX_EGRESS_UPSTREAM unset after a scope or policy change) must not
-	// adopt a stale holder that still carries the old value. Non-ARTEX env
-	// (PATH, HOME, injected runtime vars) is ignored: only this runner's own
-	// contract keys decide adoption.
-	holderEnv := make(map[string]string, len(info.Config.Env))
-	for _, e := range info.Config.Env {
-		if k, v, ok := strings.Cut(e, "="); ok && strings.HasPrefix(k, "ARTEX_") {
-			holderEnv[k] = v
-		}
-	}
-	for _, e := range specEnv {
-		k, v, ok := strings.Cut(e, "=")
-		if !ok || !strings.HasPrefix(k, "ARTEX_") {
-			continue
-		}
-		if holderEnv[k] != v {
-			// Same task, outdated configuration (e.g. a proxy created before
-			// a scope change, or still carrying a removed ARTEX_* value):
-			// recreate under the reclaimed name so the adopted container
-			// can never carry a stale scope or policy.
-			return info.ID, errReclaimName
-		}
-	}
-	for k := range holderEnv {
-		foundInSpec := false
-		for _, e := range specEnv {
-			if sk, _, ok := strings.Cut(e, "="); ok && sk == k {
-				foundInSpec = true
-				break
-			}
-		}
-		if !foundInSpec {
-			// The holder carries an ARTEX_* key the spec no longer sets
-			// (unset policy/deny rules): stale, must be recreated.
-			return info.ID, errReclaimName
-		}
-	}
-	log.Printf("[runner] create container %s: name already held by runner-managed container %s; adopting it", name, info.ID)
-	return info.ID, nil
+	// Ours: remove by ID and let the caller recreate from the current spec,
+	// so the replacement can never carry stale settings this inspect never
+	// compared (privileged, capabilities, network mode, mounts, user, DNS).
+	return info.ID, errReclaimName
 }
 
 func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
@@ -671,7 +639,17 @@ func scopeFingerprint(domains, cidrs []string) string {
 	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
 }
 
+var errTaskTopologyRefresh = errors.New("task container topology requires reconciliation")
+
 func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic bool) (*taskContainers, error) {
+	return b.ensureTaskMode(ctx, taskID, scopeDomains, scopeCIDRs, recordTraffic, true)
+}
+
+// ensureTaskMode validates or reconciles a task's shared container topology.
+// A caller holding only execGate.RLock passes allowReconcile=false: healthy
+// resources may be reused, but any mutation is deferred until the caller can
+// retry with execGate.Lock and no sibling command still using those resources.
+func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic, allowReconcile bool) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
@@ -700,26 +678,38 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
-		if !proxyOK && tc.proxyID != "" {
-			b.removeContainer(ctx, tc.proxyID)
-			tc.proxyID = ""
-		}
 		recorderOK := !recorderEnabled && tc.recorderID == ""
 		if recorderEnabled {
 			recorderOK = tc.recorderID != "" && b.startContainer(ctx, tc.recorderID) == nil && b.waitContainerHealthy(ctx, tc.recorderID, 20*time.Second) == nil
-			if !recorderOK && tc.recorderID != "" {
-				_ = b.removeContainer(ctx, tc.recorderID)
-				tc.recorderID = ""
-			}
 		}
-		if proxyOK && recorderOK {
-			if err := b.ensureWorkerStarted(ctx, tc); err != nil {
+		workerOK := tc.workerID != "" && b.startContainer(ctx, tc.workerID) == nil
+		if proxyOK && recorderOK && workerOK {
+			return tc, nil
+		}
+		if !allowReconcile {
+			return nil, errTaskTopologyRefresh
+		}
+		if !proxyOK && tc.proxyID != "" {
+			if err := b.removeContainer(ctx, tc.proxyID); err != nil {
 				return nil, err
 			}
-			if tc.workerID != "" {
-				return tc, nil
-			}
+			tc.proxyID = ""
 		}
+		if !recorderOK && tc.recorderID != "" {
+			if err := b.removeContainer(ctx, tc.recorderID); err != nil {
+				return nil, err
+			}
+			tc.recorderID = ""
+		}
+		if !workerOK && tc.workerID != "" {
+			if err := b.removeContainer(ctx, tc.workerID); err != nil {
+				return nil, err
+			}
+			tc.workerID = ""
+		}
+	}
+	if !allowReconcile {
+		return nil, errTaskTopologyRefresh
 	}
 
 	// Prepare per-task workspace directory (owned by 10001:10001 when running as root)
@@ -798,14 +788,18 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 	workerNeedsRecreate := false
 	if recorderEnabled {
-		// A recovered recorder has no in-memory configuration fingerprint.
-		// Recreate it together with a reconciled proxy so image/upstream/CA
-		// changes cannot leave a healthy but stale sidecar in service.
-		if scopeChanged && tc.recorderID != "" {
-			if err := b.removeContainer(ctx, tc.recorderID); err != nil {
-				return nil, err
+		// The recorder reaches the egress proxy by its stable container name, so
+		// an approved-scope refresh does not require replacing the recorder or
+		// worker. Keeping both alive avoids dropping their shared listener and
+		// active command streams during a proxy-only policy update.
+		if tc.recorderID != "" {
+			recorderOK := b.startContainer(ctx, tc.recorderID) == nil && b.waitContainerHealthy(ctx, tc.recorderID, 20*time.Second) == nil
+			if !recorderOK {
+				if err := b.removeContainer(ctx, tc.recorderID); err != nil {
+					return nil, err
+				}
+				tc.recorderID = ""
 			}
-			tc.recorderID = ""
 		}
 		if tc.recorderID == "" {
 			recorderSpec := map[string]any{
@@ -949,6 +943,26 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	return tc, nil
 }
 
+func (b *DockerBackend) taskForExec(taskID string) *taskContainers {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tc := b.tasks[taskID]
+	if tc == nil {
+		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
+		b.tasks[taskID] = tc
+	}
+	return tc
+}
+
+func (b *DockerBackend) execNeedsTopologyRefresh(tc *taskContainers, req ExecRequest) bool {
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	recorderEnabled := b.cfg.RecorderEnabled && req.RecordTraffic
+	return tc.scopeHash != scopeFingerprint(req.ScopeDomains, req.ScopeCIDRs) ||
+		tc.proxyID == "" || tc.workerID == "" ||
+		recorderEnabled != (tc.recorderID != "")
+}
+
 // ensureWorkerStarted runs under the task lifecycle lock. Clear a stale ID only
 // after Docker confirms removal or absence so cleanup can be retried on failure.
 func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContainers) error {
@@ -968,7 +982,31 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic)
+	gateTC := b.taskForExec(taskID)
+	exclusive := b.execNeedsTopologyRefresh(gateTC, req)
+	if exclusive {
+		gateTC.execGate.Lock()
+	} else {
+		gateTC.execGate.RLock()
+	}
+	unlockGate := func() {
+		if exclusive {
+			gateTC.execGate.Unlock()
+		} else {
+			gateTC.execGate.RUnlock()
+		}
+	}
+
+	tc, err := b.ensureTaskMode(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic, exclusive)
+	if errors.Is(err, errTaskTopologyRefresh) && !exclusive {
+		// A local container disappeared or became unhealthy after the cheap
+		// preflight. Upgrade to the exclusive gate before repairing it.
+		unlockGate()
+		exclusive = true
+		gateTC.execGate.Lock()
+		tc, err = b.ensureTaskMode(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic, true)
+	}
+	defer unlockGate()
 	if err != nil {
 		return ExecResponse{}, err
 	}

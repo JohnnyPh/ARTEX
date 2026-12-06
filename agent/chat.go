@@ -261,11 +261,6 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
-		// ARTEX_SANDBOX=required: Monitor would spawn the command locally on the
-		// panel host, outside the runner and the egress policy (see
-		// DisableBackgroundTasksInSandbox). Chat and retest conversations have
-		// no task sandbox context, so this matches the Bash refusal posture.
-		DisableBackgroundTasks: DisableBackgroundTasksInSandbox(),
 	}
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()
@@ -281,7 +276,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
+	s := newSession(opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
