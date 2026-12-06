@@ -105,6 +105,9 @@ func TestWorkerDockerfileUsesReviewedPlaywrightCLI(t *testing.T) {
 	if !strings.Contains(string(raw), "playwright-cli install-browser chromium --with-deps") {
 		t.Fatal("Dockerfile.worker does not preinstall the CLI Chromium build")
 	}
+	if !strings.Contains(string(raw), "PLAYWRIGHT_MCP_BROWSER=chromium") {
+		t.Fatal("Dockerfile.worker must select the installed Chromium channel")
+	}
 }
 
 // Skills that tell an agent to install a Playwright package must name the
