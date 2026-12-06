@@ -137,6 +137,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 						desc += sharedBrowserToolNote
 						tool = &sharedBrowserTool{CoreTool: t, b: browser, holder: browserHolder, label: browserLabel}
 					}
+					// A task worker sees its files at /workspace, while panel-hosted
+					// and remote-container MCP servers use the panel task path. Make
+					// that boundary transparent and confine every translation to the
+					// calling task before the MCP receives its input.
+					tool = &mcpWorkspacePathTool{CoreTool: tool}
 					extra = append(extra, agent.DecorateTool(tool, desc, nil))
 					allNames = append(allNames, t.Name())
 					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
