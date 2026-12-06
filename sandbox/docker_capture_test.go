@@ -264,6 +264,9 @@ func TestCaptureExecEnv(t *testing.T) {
 			t.Fatalf("%s = %q, want the worker capture CA", k, got[k])
 		}
 	}
+	if got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"] != "true" {
+		t.Fatalf("Playwright TLS override = %q, want true while capture is chained", got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"])
+	}
 	if got["FOO"] != "bar" || in["SSL_CERT_FILE"] != "/app/data/traffic/_ca/mitmproxy-ca-cert.pem" {
 		t.Fatalf("env = %v, input = %v", got, in)
 	}
@@ -272,6 +275,9 @@ func TestCaptureExecEnv(t *testing.T) {
 		if _, ok := got[k]; ok {
 			t.Fatalf("unchained capture kept %s=%q", k, got[k])
 		}
+	}
+	if _, ok := got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"]; ok {
+		t.Fatal("unchained capture kept the Playwright TLS override")
 	}
 }
 

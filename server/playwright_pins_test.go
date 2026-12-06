@@ -88,6 +88,25 @@ func TestDockerfilePlaywrightPinsBundleFixedChromium(t *testing.T) {
 	}
 }
 
+func TestWorkerDockerfileUsesReviewedPlaywrightCLI(t *testing.T) {
+	panelPins := dockerfilePlaywrightPins(t)
+	raw, err := os.ReadFile(filepath.Join("..", "Dockerfile.worker"))
+	if err != nil {
+		t.Fatalf("read Dockerfile.worker: %v", err)
+	}
+	re := regexp.MustCompile(`(?m)^ARG PLAYWRIGHT_CLI_VERSION=(\S+)\s*$`)
+	m := re.FindStringSubmatch(string(raw))
+	if len(m) != 2 {
+		t.Fatal("Dockerfile.worker has no exact PLAYWRIGHT_CLI_VERSION pin")
+	}
+	if m[1] != panelPins["PLAYWRIGHT_CLI_VERSION"] {
+		t.Fatalf("worker Playwright CLI=%s, panel=%s", m[1], panelPins["PLAYWRIGHT_CLI_VERSION"])
+	}
+	if !strings.Contains(string(raw), "playwright-cli install-browser chromium --with-deps") {
+		t.Fatal("Dockerfile.worker does not preinstall the CLI Chromium build")
+	}
+}
+
 // Skills that tell an agent to install a Playwright package must name the
 // version the image ships, never a floating tag.
 func TestSkillPlaywrightInstallsMatchDockerfilePins(t *testing.T) {
