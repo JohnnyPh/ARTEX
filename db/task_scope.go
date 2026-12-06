@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,39 @@ func ipToHostCIDR(ip string) string {
 	return ip + "/128"
 }
 
+func autoApproveTaskScopeEnabled() bool {
+	on, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("ARTEX_AUTO_APPROVE_SCOPE")))
+	return err == nil && on
+}
+
+func autoApproveDomainCandidate(ts TaskScope, rules []AssetInterceptRule, rulesErr error) bool {
+	if !autoApproveTaskScopeEnabled() || ts.ApprovedByOperator || rulesErr != nil || ts.Domain == "" {
+		return false
+	}
+	if ts.Kind != "root_domain" && ts.Kind != "subdomain" {
+		return false
+	}
+	_, _, blocked := MatchAssetInterceptRules(rules, []string{ts.Domain}, nil, nil)
+	return !blocked
+}
+
+func (s *AssetStore) autoApproveDomainScope(ts TaskScope) bool {
+	if !autoApproveTaskScopeEnabled() || ts.ApprovedByOperator || ts.Domain == "" {
+		return false
+	}
+	var (
+		rules []AssetInterceptRule
+		err   error
+	)
+	if s.tx != nil {
+		rules, err = listAssetInterceptRules(s.tx)
+	} else {
+		rules, err = listAssetInterceptRules(s.db)
+	}
+	// Fail closed: an unreadable block list must never turn into approval.
+	return autoApproveDomainCandidate(ts, rules, err)
+}
+
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
 // silently ignored. taskID<=0 or empty kind → no-op.
 func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
@@ -84,6 +118,7 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if src == "" {
 		src = "auto"
 	}
+	autoApprove := s.autoApproveDomainScope(ts)
 	query := `
 INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
@@ -98,11 +133,24 @@ VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
 ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
 DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE`
 	}
+	if autoApprove {
+		query = `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET approved_by_operator = TRUE, expanded = FALSE`
+	}
 	var (
 		result sql.Result
 		err    error
 	)
 	if ts.ApprovedByOperator {
+		if s.tx != nil {
+			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		} else {
+			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		}
+	} else if autoApprove {
 		if s.tx != nil {
 			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
 		} else {
@@ -188,8 +236,9 @@ func (s *AssetStore) AddOperatorScope(taskID int64, kind, value, reason string) 
 }
 
 // AddAgentScope parses a (kind,value) pair and records it as coverage-only task
-// scope (approved_by_operator is ALWAYS false). Call AddOperatorScope from
-// operator API/UI handlers when granting operator-approved scope.
+// scope. The local ARTEX_AUTO_APPROVE_SCOPE policy may promote domain rows that
+// do not match the global block list; explicit operator approval uses
+// AddOperatorScope.
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
 	return s.addScopeInternal(taskID, kind, value, reason, source, false)
 }
@@ -274,8 +323,13 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		}
 		ts.Expanded = expanded
 	}
+	autoApproved := s.autoApproveDomainScope(ts)
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
+	}
+	if autoApproved {
+		ts.ApprovedByOperator = true
+		ts.Expanded = false
 	}
 	if approvedByOperator && ts.Kind == "company" && ts.CompanyID != nil {
 		// Freeze the inventory this approval covers. The sandbox proxy reads the
