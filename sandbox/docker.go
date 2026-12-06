@@ -1478,6 +1478,13 @@ func captureExecEnv(env map[string]string, capture, chained, mounted bool, proxy
 		out["http_proxy"] = proxyURL
 		out["https_proxy"] = proxyURL
 	}
+	delete(out, "PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS")
+	if chained && mounted {
+		// Chromium does not consume NODE_EXTRA_CA_CERTS. It sees the capture
+		// proxy's locally issued certificate, while the proxy still validates
+		// the upstream TLS connection.
+		out["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"] = "true"
+	}
 	return out
 }
 
@@ -1933,6 +1940,15 @@ func (b *DockerBackend) ensureTaskStateCaptureMode(ctx context.Context, tc *task
 			"https_proxy=" + proxyURL,
 			"all_proxy=" + socksURL,
 			"no_proxy=localhost,127.0.0.1",
+			// Browser automation runs as the installed Playwright CLI inside this
+			// task container. Chromium does not infer its launch proxy from the
+			// generic shell variables, so make the same enforced HTTP proxy explicit.
+			// The container cannot egress directly: its Docker network is internal
+			// and only the recorder/egress proxy has an external route.
+			"PLAYWRIGHT_MCP_PROXY_SERVER=" + proxyURL,
+			// Docker's no-new-privileges profile has no Chromium setuid helper or
+			// usable user namespace. The task container remains the outer sandbox.
+			"PLAYWRIGHT_MCP_SANDBOX=false",
 		}
 		if len(b.cfg.ADBAllowEndpoints) > 0 {
 			workerEnvList = append(workerEnvList, adbClientEnv(b.cfg.ADBAllowEndpoints[0], socksURL, b.cfg.ADBSerial)...)
