@@ -890,6 +890,15 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 			"https_proxy=" + proxyURL,
 			"all_proxy=" + socksURL,
 			"no_proxy=localhost,127.0.0.1",
+			// Browser automation runs as the installed Playwright CLI inside this
+			// task container. Chromium does not infer its launch proxy from the
+			// generic shell variables, so make the same enforced HTTP proxy explicit.
+			// The container cannot egress directly: its Docker network is internal
+			// and only the recorder/egress proxy has an external route.
+			"PLAYWRIGHT_MCP_PROXY_SERVER=" + proxyURL,
+			// Docker's no-new-privileges profile has no Chromium setuid helper or
+			// usable user namespace. The task container remains the outer sandbox.
+			"PLAYWRIGHT_MCP_SANDBOX=false",
 		}
 		workerBinds := []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"}
 		if recorderEnabled {
@@ -900,6 +909,10 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 				"REQUESTS_CA_BUNDLE="+recorderCA,
 				"GIT_SSL_CAINFO="+recorderCA,
 				"NODE_EXTRA_CA_CERTS="+recorderCA,
+				// Chromium does not consume NODE_EXTRA_CA_CERTS. It sees the
+				// recorder's locally issued certificate, while the recorder remains
+				// responsible for validating the upstream TLS connection.
+				"PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS=true",
 			)
 			workerBinds = append(workerBinds, b.hostRecorderCA(ctx)+":"+recorderCA+":ro")
 		}
