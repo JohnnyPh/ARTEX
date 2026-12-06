@@ -60,6 +60,7 @@ WORKDIR /workspace
 ENV HOME=/home/exec \
     LANG=C.UTF-8 \
     TERM=xterm \
+    PLAYWRIGHT_MCP_BROWSER=chromium \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     WORDLISTS_DIR=/opt/wordlists \
     FFUF_WORDLISTS_DIR=/opt/wordlists
