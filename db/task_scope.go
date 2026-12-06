@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,6 +81,39 @@ func hostPrefixKind(kind, cidr string) string {
 	return kind
 }
 
+func autoApproveTaskScopeEnabled() bool {
+	on, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("ARTEX_AUTO_APPROVE_SCOPE")))
+	return err == nil && on
+}
+
+func autoApproveDomainCandidate(ts TaskScope, rules []AssetInterceptRule, rulesErr error) bool {
+	if !autoApproveTaskScopeEnabled() || ts.ApprovedByOperator || rulesErr != nil || ts.Domain == "" {
+		return false
+	}
+	if ts.Kind != "root_domain" && ts.Kind != "subdomain" {
+		return false
+	}
+	_, _, blocked := MatchAssetInterceptRules(rules, []string{ts.Domain}, nil, nil)
+	return !blocked
+}
+
+func (s *AssetStore) autoApproveDomainScope(ts TaskScope) bool {
+	if !autoApproveTaskScopeEnabled() || ts.ApprovedByOperator || ts.Domain == "" {
+		return false
+	}
+	var (
+		rules []AssetInterceptRule
+		err   error
+	)
+	if s.tx != nil {
+		rules, err = listAssetInterceptRules(s.tx)
+	} else {
+		rules, err = listAssetInterceptRules(s.db)
+	}
+	// Fail closed: an unreadable block list must never turn into approval.
+	return autoApproveDomainCandidate(ts, rules, err)
+}
+
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
 // silently ignored. taskID<=0 or empty kind → no-op.
 func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
@@ -104,6 +138,7 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if src == "" {
 		src = "auto"
 	}
+	autoApprove := s.autoApproveDomainScope(ts)
 	query := `
 INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
@@ -131,11 +166,24 @@ DO UPDATE SET
 WHERE NOT task_scope.approved_by_operator OR task_scope.expanded`
 		}
 	}
+	if autoApprove {
+		query = `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET approved_by_operator = TRUE, expanded = FALSE`
+	}
 	var (
 		result sql.Result
 		err    error
 	)
 	if ts.ApprovedByOperator {
+		if s.tx != nil {
+			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		} else {
+			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		}
+	} else if autoApprove {
 		if s.tx != nil {
 			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
 		} else {
@@ -239,8 +287,9 @@ func (s *AssetStore) AddOperatorScope(taskID int64, kind, value, reason string) 
 // non-Turbo tasks approved_by_operator is ALWAYS false (coverage-only); on a
 // Turbo task rows that pass hard-deny and asset block checks are promoted to
 // approved_by_operator=true with source='turbo' so workers are not blocked by
-// egress 403s. Call AddOperatorScope from operator API/UI handlers when
-// granting operator-approved scope.
+// egress 403s. Outside Turbo, the local ARTEX_AUTO_APPROVE_SCOPE policy may
+// promote domain rows that do not match the global block list. Explicit
+// operator approval uses AddOperatorScope.
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
 	if taskID > 0 && s.tx == nil && kind == "company" {
 		tx, err := s.db.Begin()
@@ -425,8 +474,13 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		// do not refresh/expand an already-approved grant when the agent repeats it.
 		shouldSnapshotCompany = !found || !existingApproved
 	}
+	autoApproved := s.autoApproveDomainScope(ts)
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
+	}
+	if autoApproved {
+		ts.ApprovedByOperator = true
+		ts.Expanded = false
 	}
 	if turboPromoted {
 		if found, persistedSrc, persistedApproved, persistedExpanded, err := s.lookupTaskScope(ts, false); err != nil {

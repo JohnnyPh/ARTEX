@@ -1,6 +1,9 @@
 package db
 
-import "time"
+import (
+	"database/sql"
+	"time"
+)
 
 // AssetInterceptRule is one row of asset_intercept_rules — a global asset
 // blocklist entry. Unlike intercept_rules (which matches tool name / input),
@@ -28,9 +31,12 @@ func scanAssetInterceptRule(row interface{ Scan(...any) error }) (AssetIntercept
 	return r, err
 }
 
-// ListAssetInterceptRules returns all rules, built-ins first then newest first.
-func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
-	rows, err := d.Query(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
+type assetInterceptRuleQueryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func listAssetInterceptRules(q assetInterceptRuleQueryer) ([]AssetInterceptRule, error) {
+	rows, err := q.Query(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +50,11 @@ func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ListAssetInterceptRules returns all rules, built-ins first then newest first.
+func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
+	return listAssetInterceptRules(d)
 }
 
 // CreateAssetInterceptRule inserts a new user rule (builtin is always false here).
