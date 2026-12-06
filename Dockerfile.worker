@@ -62,8 +62,10 @@ RUN set -eu; \
       go version -m "$bin" | grep -q "GOARCH=${TARGETARCH}"; \
     done
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 ARG TARGETARCH
+ARG PLAYWRIGHT_CLI_VERSION=0.1.25
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 # Keep these version/checksum values in sync with Dockerfile.mcp-rea; the
 # Dockerfile pin test checks both images carry the same platform-tools release.
 ARG ANDROID_PLATFORM_TOOLS_VERSION=37.0.3
@@ -130,6 +132,16 @@ RUN set -eux; \
       rm -rf /tmp/platform-tools.zip /tmp/pt; \
     fi
 
+# The panel's stdio browser MCP is intentionally unavailable when sandboxing is
+# required. Install the official CLI in the task worker instead: it shares the
+# task workspace and the runner-enforced proxy-only network without downloading
+# code or a browser at run time. Keep this pin aligned with the panel image.
+RUN npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
+    && playwright-cli --help >/dev/null \
+    && playwright-cli install-browser chromium --with-deps \
+    && chmod -R a+rX /opt/ms-playwright \
+    && rm -rf /root/.npm /var/lib/apt/lists/*
+
 COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
 RUN chmod 0755 /usr/local/bin/artex-exec-wrap
 
@@ -188,6 +200,7 @@ WORKDIR /workspace
 ENV HOME=/home/exec \
     LANG=C.UTF-8 \
     TERM=xterm \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     WORDLISTS_DIR=/opt/wordlists \
     FFUF_WORDLISTS_DIR=/opt/wordlists
 ARG ARTEX_VERSION=dev

@@ -290,6 +290,9 @@ func TestCaptureExecEnv(t *testing.T) {
 	if got["WGETRC"] != "/etc/artex-capture/wgetrc" {
 		t.Fatalf("WGETRC = %q, want /etc/artex-capture/wgetrc", got["WGETRC"])
 	}
+	if got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"] != "true" {
+		t.Fatalf("Playwright TLS override = %q, want true while capture is chained", got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"])
+	}
 	if got["FOO"] != "bar" || in["SSL_CERT_FILE"] != "/app/data/traffic/_ca/mitmproxy-ca-cert.pem" {
 		t.Fatalf("env = %v, input = %v", got, in)
 	}
@@ -306,7 +309,7 @@ func TestCaptureExecEnv(t *testing.T) {
 	}
 	// Capture on without the chained proxy or without the worker's CA mount
 	// drops WGETRC like the CA variables, even when a caller passed one.
-	withStale := map[string]string{"SSL_CERT_FILE": "/panel/ca.pem", "WGETRC": "/home/exec/.wgetrc", "FOO": "bar"}
+	withStale := map[string]string{"SSL_CERT_FILE": "/panel/ca.pem", "WGETRC": "/home/exec/.wgetrc", "PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS": "stale", "FOO": "bar"}
 	for _, tc := range []struct{ chained, mounted bool }{{true, false}, {false, true}, {false, false}} {
 		got = captureExecEnv(withStale, true, tc.chained, tc.mounted, "artex-egress-t1", "")
 		for _, k := range captureEnvNames {
@@ -316,6 +319,9 @@ func TestCaptureExecEnv(t *testing.T) {
 		}
 		if _, ok := got["WGETRC"]; ok {
 			t.Fatalf("chained=%t mounted=%t kept WGETRC=%q", tc.chained, tc.mounted, got["WGETRC"])
+		}
+		if _, ok := got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"]; ok {
+			t.Fatalf("chained=%t mounted=%t kept Playwright TLS override=%q", tc.chained, tc.mounted, got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"])
 		}
 		if _, ok := got["HTTP_PROXY"]; ok {
 			t.Fatalf("chained=%t mounted=%t injected HTTP_PROXY: %v", tc.chained, tc.mounted, got)
@@ -328,6 +334,9 @@ func TestCaptureExecEnv(t *testing.T) {
 	got = captureExecEnv(withStale, true, true, true, "artex-egress-t1", callTok)
 	if got["WGETRC"] != captureWgetRCPath {
 		t.Fatalf("WGETRC = %q, want %q", got["WGETRC"], captureWgetRCPath)
+	}
+	if got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"] != "true" {
+		t.Fatalf("Playwright TLS override = %q, want true", got["PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS"])
 	}
 }
 func mapsEqual(a, b map[string]string) bool {
