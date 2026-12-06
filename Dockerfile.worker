@@ -12,7 +12,9 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-nmap ./cmd/artex-nmap
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+ARG PLAYWRIGHT_CLI_VERSION=0.1.25
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -31,6 +33,16 @@ RUN set -eux; \
 RUN python3 -X pycache_prefix=/usr/local/lib/artex-pycache -m compileall -q -j0 \
       "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" /usr/lib/python3/dist-packages
 
+# The panel's stdio browser MCP is intentionally unavailable when sandboxing is
+# required. Install the official CLI in the task worker instead: it shares the
+# task workspace and the runner-enforced proxy-only network without downloading
+# code or a browser at run time. Keep this pin aligned with the panel image.
+RUN npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
+    && playwright-cli --help >/dev/null \
+    && playwright-cli install-browser chromium --with-deps \
+    && chmod -R a+rX /opt/ms-playwright \
+    && rm -rf /root/.npm /var/lib/apt/lists/*
+
 COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
 RUN chmod 0755 /usr/local/bin/artex-exec-wrap
 
@@ -48,6 +60,7 @@ WORKDIR /workspace
 ENV HOME=/home/exec \
     LANG=C.UTF-8 \
     TERM=xterm \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     WORDLISTS_DIR=/opt/wordlists \
     FFUF_WORDLISTS_DIR=/opt/wordlists
 CMD ["sleep", "infinity"]
