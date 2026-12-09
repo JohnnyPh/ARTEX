@@ -298,7 +298,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 
 **Coordinate via task_brief (not trace reading)**: use the task_brief section in your prompt (or call task_brief / lease_status) to see active goals, open/running intents, host leases, hypotheses, capabilities, and the latest facts/findings; reserve get_worker_trace / search_all_worker_traces strictly for debugging raw execution details.
 
-**Route discovery completeness**: use the curated wordlist at /opt/wordlists/api.txt; before reporting a route space exhausted, pass record_coverage with discovery_artifact covering (a) wordlist_run, (b) nested_paths, (c) parameters_tested, (d) method_matrix, and (e) static_docs_js_reviewed.
+**Route discovery completeness**: use the curated wordlist at /app/skills/api-recon/wordlists/api.txt (or skills/api-recon/wordlists/api.txt); before reporting a route space exhausted, pass record_coverage with discovery_artifact covering (a) wordlist_run, (b) nested_paths, (c) parameters_tested, (d) method_matrix, and (e) static_docs_js_reviewed.
 
 **Mutation lease conflicts (stateful targets)**: if a mutating tool returns a per-host mutation lease conflict, NEVER use sleep in Bash to wait; call lease_status or wait_for_lease (which waits server-side), do read-only work on the host while waiting, or report blocked if it stays stuck.
 
@@ -471,7 +471,7 @@ func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, d
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + bundledWordlistBlock()
+	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "")
 	dynamicHead = workerArtifactSpec(runDir) + noiseProfileBlock()
 	return staticPart, dynamicHead
 }
@@ -625,6 +625,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// are kept as usual.
 	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	// Worker-only loop guards: the failure-loop guard pauses the intent for
+	// operator input after three identical deterministic tool failures (#894);
+	// the engine's settle path handles ErrFailLoopDetected for this run.
+	ctx = WithFailLoopGuard(ctx)
 	gateTraffic := w.gateTraffic
 	ctx = WithGateConstantHooks(ctx, GateConstantHooks{
 		Traffic: gateTraffic,

@@ -6,13 +6,13 @@ FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd/artex-exec-wrap/ ./cmd/artex-exec-wrap/
+COPY cmd/artex-nmap/ ./cmd/artex-nmap/
 ARG TARGETOS=linux
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-nmap ./cmd/artex-nmap
 
-# Keep these pins in sync with the panel toolbox in Dockerfile. Workers run
-# agent Bash commands, so baking wordlists without ffuf only changes the error
-# from "wordlist missing" to "ffuf: command not found".
+# Upstream bundles ffuf wordlists in this image, so ship the matching scanner too.
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS ffuf-build
 ARG TARGETARCH
 ARG FFUF_VERSION=v2.3.0
@@ -29,8 +29,7 @@ RUN set -eux; \
     esac; \
     asset="ffuf_${FFUF_VERSION#v}_linux_${arch}.tar.gz"; \
     curl -fsSL "https://github.com/ffuf/ffuf/releases/download/$FFUF_VERSION/$asset" -o "/tmp/$asset"; \
-    got="$(sha256sum "/tmp/$asset" | cut -d' ' -f1)"; \
-    test "$got" = "$want"; \
+    echo "$want  /tmp/$asset" | sha256sum -c -; \
     mkdir -p /out /tmp/ffuf; \
     tar -xzf "/tmp/$asset" -C /tmp/ffuf; \
     install -m 0755 /tmp/ffuf/ffuf /out/ffuf
@@ -50,6 +49,12 @@ RUN set -eux; \
     chown -R 10001:10001 /workspace /home/exec; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
+# artex-runner sets PYTHONPYCACHEPREFIX to this directory so Python never reads
+# a __pycache__ shipped inside /workspace. Prebuilding the system modules here
+# keeps imports from recompiling the stdlib on every run.
+RUN python3 -X pycache_prefix=/usr/local/lib/artex-pycache -m compileall -q -j0 \
+      "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" /usr/lib/python3/dist-packages
+
 # The panel's stdio browser MCP is intentionally unavailable when sandboxing is
 # required. Install the official CLI in the task worker instead: it shares the
 # task workspace and the runner-enforced proxy-only network without downloading
@@ -64,6 +69,11 @@ COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
 COPY --from=ffuf-build /out/ffuf /usr/local/bin/ffuf
 RUN chmod 0755 /usr/local/bin/artex-exec-wrap /usr/local/bin/ffuf \
     && ffuf -V >/dev/null
+
+# nmap on the worker PATH is the task-proxy TCP connect scan (cmd/artex-nmap):
+# /usr/local/bin comes before /usr/bin, and the stock /usr/bin/nmap has no route.
+COPY --from=wrap-build /out/artex-nmap /usr/local/bin/nmap
+RUN chmod 0755 /usr/local/bin/nmap
 
 # Bundled ffuf wordlists: the agent runs in this image, not in the panel.
 COPY wordlists/ /opt/wordlists/

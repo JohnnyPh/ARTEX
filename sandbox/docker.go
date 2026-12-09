@@ -11,9 +11,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,19 +25,20 @@ import (
 
 // DockerConfig configures the DockerBackend for artex-runner.
 type DockerConfig struct {
-	SocketPath        string // default /var/run/docker.sock
-	WorkerImage       string // default artex-worker:local
-	ProxyImage        string // default artex-egress-proxy:local
-	RecorderImage     string // default artex-recorder:local
-	RecorderEnabled   bool   // off by default; worker HTTP(S) goes through a per-task recorder when on
-	WorkspaceRoot     string // panel/runner path, default /app/data/tasks
-	HostWorkspaceRoot string // host path used in Docker bind mounts (defaults to WorkspaceRoot)
-	AuditRoot         string // proxy-only egress audit log dir (never mounted into worker)
-	HostAuditRoot     string // host path used in Docker bind mounts for AuditRoot
-	TrafficRoot       string // panel traffic store path, default /app/data/traffic
-	HostTrafficRoot   string // host path bind-mounted into recorder containers
-	TaskNetPrefix     string // default artex-task-
-	EgressNet         string // default egress-net
+	MCPProfiles       map[string]MCPProfile // administrator-owned; never populated from exec requests
+	SocketPath        string                // default /var/run/docker.sock
+	WorkerImage       string                // default artex-worker:local
+	ProxyImage        string                // default artex-egress-proxy:local
+	RecorderImage     string                // default artex-recorder:local
+	RecorderEnabled   bool                  // off by default; worker HTTP(S) goes through a per-task recorder when on
+	WorkspaceRoot     string                // panel/runner path, default /app/data/tasks
+	HostWorkspaceRoot string                // host path used in Docker bind mounts (defaults to WorkspaceRoot)
+	AuditRoot         string                // proxy-only egress audit log dir (never mounted into worker)
+	HostAuditRoot     string                // host path used in Docker bind mounts for AuditRoot
+	TrafficRoot       string                // panel traffic store path, default /app/data/traffic
+	HostTrafficRoot   string                // host path bind-mounted into recorder containers
+	TaskNetPrefix     string                // default artex-task-
+	EgressNet         string                // default egress-net
 	// TaskDNS overrides the DNS servers of the egress proxy. The worker does
 	// not resolve names, so it keeps no DNS configuration. Empty keeps
 	// Docker's default (the embedded resolver at 127.0.0.11). On Docker
@@ -46,6 +49,8 @@ type DockerConfig struct {
 }
 
 type taskContainers struct {
+	mcps       map[string]*mcpContainer // protected by cleanupMu
+	mcpEpoch   uint64                   // protected by mu; invalidates calls arriving before pause/delete
 	taskID     string
 	workerID   string
 	proxyID    string
@@ -55,11 +60,6 @@ type taskContainers struct {
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
-	// execGate lets ordinary commands run concurrently while making a scope or
-	// recorder topology refresh wait until every in-flight command has finished.
-	// Without it, one worker can delete the shared proxy/recorder underneath a
-	// sibling worker that is still using it.
-	execGate sync.RWMutex
 }
 
 // cleanupTimeout bounds Docker calls that must still complete after the
@@ -200,8 +200,8 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return 0, err
 	}
+	var proxies, recorders []string
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for _, c := range list {
 		if c.Labels[LabelManagedBy] != ManagedByRunner {
 			continue
@@ -219,12 +219,38 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		case ComponentWorker:
 			tc.workerID = c.ID
 		case ComponentProxy:
+			// Its scope and never-list are not known here, and a runner update
+			// may have changed them: remove it. ensureTask starts a new one at
+			// the task's next command. It stays tracked in case removal fails.
 			tc.proxyID = c.ID
+			proxies = append(proxies, c.ID)
+		case componentMCP:
+			name := c.Labels[labelMCPName]
+			if mcpNameRE.MatchString(name) {
+				if tc.mcps == nil {
+					tc.mcps = make(map[string]*mcpContainer)
+				}
+				tc.mcps[name] = &mcpContainer{id: c.ID, fingerprint: c.Labels[labelMCPConfig]}
+			}
 		case ComponentRecorder:
-			tc.recorderID = c.ID
+			// A recovered recorder has no trustworthy image/upstream fingerprint.
+			// Remove it and let the next captured exec recreate it with the proxy.
+			recorders = append(recorders, c.ID)
 		}
 	}
-	return len(b.tasks), nil
+	n := len(b.tasks)
+	b.mu.Unlock()
+	for _, id := range proxies {
+		if err := b.removeContainer(ctx, id); err != nil {
+			log.Printf("[runner] recover: %v", err)
+		}
+	}
+	for _, id := range recorders {
+		if err := b.removeContainer(ctx, id); err != nil {
+			log.Printf("[runner] recover recorder: %v", err)
+		}
+	}
+	return n, nil
 }
 
 func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
@@ -274,6 +300,64 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 		return fmt.Errorf("create network %s: HTTP %d: %s", name, cresp.StatusCode, string(raw))
 	}
 	return nil
+}
+
+// proxyNeverList is the ARTEX_NEVER_CIDRS of a task's proxy: neverCIDRs, the
+// subnets of the egress network and of the task network, the gateway of every
+// bridge network (an address of the Docker host), and the NAT64 forms of the
+// denied IPv4 ranges. Every task's proxy is on the egress network and accepts
+// any client that reaches it, so no scope may open it. Networks created later
+// are not on the list, nor are the host's other addresses.
+func (b *DockerBackend) proxyNeverList(ctx context.Context, taskNet string) (string, error) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/networks", nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("list networks: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var nets []struct {
+		Name, Driver string
+		IPAM         struct {
+			Config []struct{ Subnet, Gateway string }
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&nets); err != nil {
+		return "", fmt.Errorf("list networks: %w", err)
+	}
+	never := mustParsePrefixes(neverCIDRs)
+	add := func(p netip.Prefix) {
+		if !slices.ContainsFunc(never, func(q netip.Prefix) bool { return q.Bits() <= p.Bits() && q.Contains(p.Addr()) }) {
+			never = append(never, p)
+		}
+	}
+	egress := false
+	for _, n := range nets {
+		for _, c := range n.IPAM.Config {
+			if (n.Name == b.cfg.EgressNet || n.Name == taskNet) && c.Subnet != "" {
+				p, err := netip.ParsePrefix(c.Subnet)
+				if err != nil {
+					return "", fmt.Errorf("network %s: subnet %q: %w", n.Name, c.Subnet, err)
+				}
+				add(p.Masked())
+				egress = egress || n.Name == b.cfg.EgressNet
+			}
+			if n.Driver == "bridge" && c.Gateway != "" {
+				a, err := netip.ParseAddr(c.Gateway)
+				if err != nil {
+					return "", fmt.Errorf("network %s: gateway %q: %w", n.Name, c.Gateway, err)
+				}
+				add(netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
+			}
+		}
+	}
+	if !egress {
+		return "", fmt.Errorf("network %s: no subnet found", b.cfg.EgressNet)
+	}
+	never, _ = withNAT64Never(never, nil)
+	return joinPrefixes(never), nil
 }
 
 func (b *DockerBackend) connectNetwork(ctx context.Context, netName, containerID string) error {
@@ -639,17 +723,7 @@ func scopeFingerprint(domains, cidrs []string) string {
 	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
 }
 
-var errTaskTopologyRefresh = errors.New("task container topology requires reconciliation")
-
 func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic bool) (*taskContainers, error) {
-	return b.ensureTaskMode(ctx, taskID, scopeDomains, scopeCIDRs, recordTraffic, true)
-}
-
-// ensureTaskMode validates or reconciles a task's shared container topology.
-// A caller holding only execGate.RLock passes allowReconcile=false: healthy
-// resources may be reused, but any mutation is deferred until the caller can
-// retry with execGate.Lock and no sibling command still using those resources.
-func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic, allowReconcile bool) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
@@ -657,16 +731,22 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 		b.tasks[taskID] = tc
 	}
 	b.mu.Unlock()
+	return b.ensureTaskState(ctx, tc, scopeDomains, scopeCIDRs, &recordTraffic, nil)
+}
+
+// MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
+func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, recordTraffic *bool, epoch *uint64) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	// Delete may have completed while this request waited for the lifecycle lock.
 	b.mu.Lock()
-	current := b.tasks[taskID] == tc
+	current := b.tasks[tc.taskID] == tc && (epoch == nil || tc.mcpEpoch == *epoch)
 	b.mu.Unlock()
 	if !current {
-		return nil, fmt.Errorf("%w: task %s was deleted", ErrNotFound, taskID)
+		return nil, fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, tc.taskID)
 	}
 
+	taskID := tc.taskID
 	netName := b.cfg.TaskNetPrefix + taskID
 	tc.netName = netName
 	proxyName := "artex-egress-" + taskID
@@ -674,42 +754,33 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
 	scopeChanged := tc.scopeHash != sh
-	recorderEnabled := b.cfg.RecorderEnabled && recordTraffic
+	recorderEnabled := tc.recorderID != ""
+	if recordTraffic != nil {
+		recorderEnabled = b.cfg.RecorderEnabled && *recordTraffic
+	}
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
+		if !proxyOK && tc.proxyID != "" {
+			b.removeContainer(ctx, tc.proxyID)
+			tc.proxyID = ""
+		}
 		recorderOK := !recorderEnabled && tc.recorderID == ""
 		if recorderEnabled {
 			recorderOK = tc.recorderID != "" && b.startContainer(ctx, tc.recorderID) == nil && b.waitContainerHealthy(ctx, tc.recorderID, 20*time.Second) == nil
+			if !recorderOK && tc.recorderID != "" {
+				_ = b.removeContainer(ctx, tc.recorderID)
+				tc.recorderID = ""
+			}
 		}
-		workerOK := tc.workerID != "" && b.startContainer(ctx, tc.workerID) == nil
-		if proxyOK && recorderOK && workerOK {
-			return tc, nil
-		}
-		if !allowReconcile {
-			return nil, errTaskTopologyRefresh
-		}
-		if !proxyOK && tc.proxyID != "" {
-			if err := b.removeContainer(ctx, tc.proxyID); err != nil {
+		if proxyOK && recorderOK {
+			if err := b.ensureWorkerStarted(ctx, tc); err != nil {
 				return nil, err
 			}
-			tc.proxyID = ""
-		}
-		if !recorderOK && tc.recorderID != "" {
-			if err := b.removeContainer(ctx, tc.recorderID); err != nil {
-				return nil, err
+			if tc.workerID != "" {
+				return tc, nil
 			}
-			tc.recorderID = ""
 		}
-		if !workerOK && tc.workerID != "" {
-			if err := b.removeContainer(ctx, tc.workerID); err != nil {
-				return nil, err
-			}
-			tc.workerID = ""
-		}
-	}
-	if !allowReconcile {
-		return nil, errTaskTopologyRefresh
 	}
 
 	// Prepare per-task workspace directory (owned by 10001:10001 when running as root)
@@ -736,8 +807,14 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 	}
 
 	// Recreate proxy if missing or scope changed.
-	if tc.proxyID == "" || scopeChanged {
+	if tc.proxyID == "" || tc.scopeHash != sh {
+		// The old proxy goes first: it must not outlive a failed replacement.
 		b.removeContainer(ctx, proxyName)
+		tc.proxyID = ""
+		never, err := b.proxyNeverList(ctx, netName)
+		if err != nil {
+			return nil, err
+		}
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
 			"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
@@ -748,6 +825,7 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
+				"ARTEX_NEVER_CIDRS=" + never,
 			},
 			"Labels": map[string]string{
 				LabelTask:      taskID,
@@ -788,18 +866,14 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 
 	workerNeedsRecreate := false
 	if recorderEnabled {
-		// The recorder reaches the egress proxy by its stable container name, so
-		// an approved-scope refresh does not require replacing the recorder or
-		// worker. Keeping both alive avoids dropping their shared listener and
-		// active command streams during a proxy-only policy update.
-		if tc.recorderID != "" {
-			recorderOK := b.startContainer(ctx, tc.recorderID) == nil && b.waitContainerHealthy(ctx, tc.recorderID, 20*time.Second) == nil
-			if !recorderOK {
-				if err := b.removeContainer(ctx, tc.recorderID); err != nil {
-					return nil, err
-				}
-				tc.recorderID = ""
+		// A recovered recorder has no in-memory configuration fingerprint.
+		// Recreate it together with a reconciled proxy so image/upstream/CA
+		// changes cannot leave a healthy but stale sidecar in service.
+		if scopeChanged && tc.recorderID != "" {
+			if err := b.removeContainer(ctx, tc.recorderID); err != nil {
+				return nil, err
 			}
+			tc.recorderID = ""
 		}
 		if tc.recorderID == "" {
 			recorderSpec := map[string]any{
@@ -882,6 +956,9 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 			"HOME=/home/exec",
 			"LANG=C.UTF-8",
 			"TERM=xterm",
+			"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix,
+			"PYTHONDONTWRITEBYTECODE=1",
+			"PYTHONNOUSERSITE=1",
 			"HTTP_PROXY=" + proxyURL,
 			"HTTPS_PROXY=" + proxyURL,
 			"ALL_PROXY=" + socksURL,
@@ -934,9 +1011,15 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 				"PidsLimit":      int64(512),
 				"Memory":         int64(2 << 30),
 				"NanoCpus":       int64(2_000_000_000),
+				// The pycache prefix mirrors absolute source paths. Only the subtrees for
+				// writable source directories are writable, so py_compile still works and
+				// the prebuilt stdlib entries stay on the read-only rootfs.
 				"Tmpfs": map[string]string{
-					"/tmp":       "rw,noexec,nosuid,size=512m",
-					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
+					"/tmp":                             "rw,noexec,nosuid,size=512m",
+					"/home/exec":                       fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
+					WorkerPycachePrefix + "/workspace": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
+					WorkerPycachePrefix + "/tmp":       fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
+					WorkerPycachePrefix + "/home/exec": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
 				"Binds":       workerBinds,
 				"NetworkMode": netName,
@@ -954,26 +1037,6 @@ func (b *DockerBackend) ensureTaskMode(ctx context.Context, taskID string, scope
 	}
 
 	return tc, nil
-}
-
-func (b *DockerBackend) taskForExec(taskID string) *taskContainers {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	tc := b.tasks[taskID]
-	if tc == nil {
-		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
-		b.tasks[taskID] = tc
-	}
-	return tc
-}
-
-func (b *DockerBackend) execNeedsTopologyRefresh(tc *taskContainers, req ExecRequest) bool {
-	tc.cleanupMu.Lock()
-	defer tc.cleanupMu.Unlock()
-	recorderEnabled := b.cfg.RecorderEnabled && req.RecordTraffic
-	return tc.scopeHash != scopeFingerprint(req.ScopeDomains, req.ScopeCIDRs) ||
-		tc.proxyID == "" || tc.workerID == "" ||
-		recorderEnabled != (tc.recorderID != "")
 }
 
 // ensureWorkerStarted runs under the task lifecycle lock. Clear a stale ID only
@@ -994,32 +1057,7 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
-	start := time.Now()
-	gateTC := b.taskForExec(taskID)
-	exclusive := b.execNeedsTopologyRefresh(gateTC, req)
-	if exclusive {
-		gateTC.execGate.Lock()
-	} else {
-		gateTC.execGate.RLock()
-	}
-	unlockGate := func() {
-		if exclusive {
-			gateTC.execGate.Unlock()
-		} else {
-			gateTC.execGate.RUnlock()
-		}
-	}
-
-	tc, err := b.ensureTaskMode(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic, exclusive)
-	if errors.Is(err, errTaskTopologyRefresh) && !exclusive {
-		// A local container disappeared or became unhealthy after the cheap
-		// preflight. Upgrade to the exclusive gate before repairing it.
-		unlockGate()
-		exclusive = true
-		gateTC.execGate.Lock()
-		tc, err = b.ensureTaskMode(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic, true)
-	}
-	defer unlockGate()
+	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic)
 	if err != nil {
 		return ExecResponse{}, err
 	}
@@ -1030,6 +1068,11 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
 	}
 
+	return b.execContainer(ctx, workerID, req, func(ctx context.Context) error { return b.removeExecWorker(ctx, tc, workerID) })
+}
+
+func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error) (ExecResponse, error) {
+	start := time.Now()
 	// Wrap argv with artex-exec-wrap so every exec gets its own process group,
 	// enforces timeout_ms (SIGTERM group -> 5s -> SIGKILL -> exit 124) without
 	// relying on any agent-writable state.
@@ -1081,23 +1124,23 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		"Tty":    false,
 	})
 	if err != nil {
-		return ExecResponse{}, errors.Join(err, b.removeExecWorker(ctx, tc, workerID))
+		return ExecResponse{}, errors.Join(err, cleanup(ctx))
 	}
 	defer startResp.Body.Close()
 	if startResp.StatusCode >= 300 {
-		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d", startResp.StatusCode), b.removeExecWorker(ctx, tc, workerID))
+		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d", startResp.StatusCode), cleanup(ctx))
 	}
 
 	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, MaxOutputBytes)
 	if err := errors.Join(streamErr, execCtx.Err()); err != nil {
-		return ExecResponse{}, errors.Join(err, b.removeExecWorker(ctx, tc, workerID))
+		return ExecResponse{}, errors.Join(err, cleanup(ctx))
 	}
 
 	ic, cancelInspect := cleanupContext(ctx)
 	defer cancelInspect()
 	inspectResp, err := b.dockerDo(ic, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
 	if err != nil {
-		return ExecResponse{}, errors.Join(err, b.removeExecWorker(ctx, tc, workerID))
+		return ExecResponse{}, errors.Join(err, cleanup(ctx))
 	}
 	defer inspectResp.Body.Close()
 	var ins struct {
@@ -1107,7 +1150,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	decodeErr := json.NewDecoder(inspectResp.Body).Decode(&ins)
 	completed := ins.ExitCode != nil && ins.Running != nil && !*ins.Running
 	if decodeErr != nil || inspectResp.StatusCode != http.StatusOK || !completed {
-		return ExecResponse{}, errors.Join(fmt.Errorf("cannot prove exec completed (HTTP %d): %v", inspectResp.StatusCode, decodeErr), b.removeExecWorker(ctx, tc, workerID))
+		return ExecResponse{}, errors.Join(fmt.Errorf("cannot prove exec completed (HTTP %d): %v", inspectResp.StatusCode, decodeErr), cleanup(ctx))
 	}
 
 	exitCode := *ins.ExitCode
@@ -1119,7 +1162,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if timedOut || ctx.Err() != nil {
 		// Process-group timeout cannot kill setsid/double-fork descendants.
 		// Destroy the captured container, including its PID namespace and cgroup.
-		if err := b.removeExecWorker(ctx, tc, workerID); err != nil {
+		if err := cleanup(ctx); err != nil {
 			return ExecResponse{}, err
 		}
 	}
@@ -1165,10 +1208,11 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
-	if tc.workerID == "" {
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
-	}
-	return b.killCaptured(ctx, tc)
+	b.mu.Lock()
+	tc.mcpEpoch++
+	b.mu.Unlock()
+	mcpErr := b.removeMCPs(ctx, tc)
+	return errors.Join(mcpErr, b.killCaptured(ctx, tc))
 }
 
 // killCaptured runs the kill sequence for the worker recorded in tc. It must be
@@ -1282,9 +1326,16 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	b.mu.Lock()
+	tc.mcpEpoch++
+	b.mu.Unlock()
 
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
+
+	if err := b.removeMCPs(cctx, tc); err != nil {
+		return err
+	}
 
 	// Removing the worker also stops its processes and detaches the network
 	// endpoint. A process scan alone leaves PID 1 and the endpoint alive.

@@ -3199,8 +3199,7 @@ function CreateTaskSheet({
   } = form;
   const { profiles, companies } = state.options;
   const { pending: creating } = state.requests.create;
-  // Files are staged under drafts/<draftId>/uploads/ and adopted into the task's
-  // shared main/uploads directory before any worker starts.
+  // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
   const { pending: uploading } = state.requests.upload;
   const { count: uploadCount } = state.upload;
   const setField = (patch: Partial<typeof form>) => dispatch({ type: "formFieldChanged", patch });
@@ -3220,7 +3219,8 @@ function CreateTaskSheet({
       .catch(() => dispatch({ type: "companiesLoaded", companies: [] }));
   }, []);
 
-  // pickFiles uploads into the draft and appends the future task-workspace paths.
+  // pickFiles uploads into this draft's staging dir and appends the future
+  // task-workspace paths to the description.
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
     // crypto.randomUUID is only available in secure contexts (https/localhost); degrade when accessed via IP+http.
@@ -3370,7 +3370,7 @@ function CreateTaskSheet({
                 value={description}
                 onChange={(e) => setField({ description: e.target.value })}
               />
-              {/* Upload files are adopted into the task workspace before agents launch. */}
+              {/* Upload files are staged under drafts/ and adopted into the task workspace on creation. */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   ref={fileInputRef}

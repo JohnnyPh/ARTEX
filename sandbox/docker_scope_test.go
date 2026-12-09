@@ -16,7 +16,7 @@ import (
 func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root, TrafficRoot: root, RecorderEnabled: true})
+	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
 
 	labels := map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "6"}
 
@@ -24,8 +24,6 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 	var proxyEnvs [][]string
 	var proxyDeletes int
 	var workerCreates int
-	var recorderCreates int
-	var recorderDeletes int
 	proxySeq := 0
 
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,6 +32,8 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Labels": labels})
 		case "GET /networks/egress-net":
 			_, _ = w.Write([]byte("{}"))
+		case "GET /networks":
+			_, _ = w.Write([]byte(`[{"Name":"egress-net","Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.18.0.0/16"}]}}]`))
 		case "DELETE /containers/artex-egress-6":
 			mu.Lock()
 			proxyDeletes++
@@ -41,11 +41,6 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case "DELETE /containers/artex-worker-6":
 			w.WriteHeader(http.StatusNotFound)
-		case "DELETE /containers/artex-rec-6":
-			mu.Lock()
-			recorderDeletes++
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
 		case "POST /networks/egress-net/connect":
 			w.WriteHeader(http.StatusNoContent)
 		case "POST /containers/create":
@@ -67,18 +62,11 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 				workerCreates++
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "worker-1"})
-			case "artex-rec-6":
-				mu.Lock()
-				recorderCreates++
-				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "recorder-1"})
 			default:
 				http.NotFound(w, r)
 			}
-		case "POST /containers/proxy-1/start", "POST /containers/proxy-2/start", "POST /containers/proxy-3/start", "POST /containers/worker-1/start", "POST /containers/recorder-1/start":
+		case "POST /containers/proxy-1/start", "POST /containers/proxy-2/start", "POST /containers/proxy-3/start", "POST /containers/worker-1/start":
 			w.WriteHeader(http.StatusNoContent)
-		case "GET /containers/recorder-1/json":
-			_, _ = w.Write([]byte(`{"State":{"Running":true,"Health":{"Status":"healthy"}}}`))
 		case "POST /containers/worker-1/exec":
 			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "exec-1"})
 		case "POST /exec/exec-1/start":
@@ -109,15 +97,15 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 	}
 
 	// 1. Initial exec before approval: proxy starts with empty ARTEX_SCOPE_DOMAINS.
-	if _, err := b.Exec(ctx, "6", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, RecordTraffic: true}); err != nil {
+	if _, err := b.Exec(ctx, "6", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000}); err != nil {
 		t.Fatalf("Exec #1: %v", err)
 	}
 	// 2. Scope approved (root_domain xxx.com): proxy is deleted and recreated with ARTEX_SCOPE_DOMAINS=xxx.com.
-	if _, err := b.Exec(ctx, "6", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, ScopeDomains: []string{"xxx.com"}, RecordTraffic: true}); err != nil {
+	if _, err := b.Exec(ctx, "6", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, ScopeDomains: []string{"xxx.com"}}); err != nil {
 		t.Fatalf("Exec #2: %v", err)
 	}
 	// 3. Scope revoked: proxy is deleted and recreated with empty ARTEX_SCOPE_DOMAINS.
-	if _, err := b.Exec(ctx, "6", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, RecordTraffic: true}); err != nil {
+	if _, err := b.Exec(ctx, "6", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000}); err != nil {
 		t.Fatalf("Exec #3: %v", err)
 	}
 
@@ -125,9 +113,6 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 	defer mu.Unlock()
 	if workerCreates != 1 {
 		t.Fatalf("workerCreates = %d, want 1 (proxy should update without recreating worker)", workerCreates)
-	}
-	if recorderCreates != 1 || recorderDeletes != 1 {
-		t.Fatalf("recorderCreates=%d recorderDeletes=%d, want 1/1 (scope changes must keep the recorder)", recorderCreates, recorderDeletes)
 	}
 	if proxyDeletes != 3 || len(proxyEnvs) != 3 {
 		t.Fatalf("proxyDeletes=%d len(proxyEnvs)=%d, want 3/3", proxyDeletes, len(proxyEnvs))

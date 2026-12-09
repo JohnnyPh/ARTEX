@@ -8,12 +8,13 @@ import {
 import { setSlice } from "@/lib/reducers/slice";
 import type { AssetInterceptRuleInput, Company, LLMProfile, TaskCredentialInput } from "@/lib/types";
 
-// UPLOAD_MARKER labels the auto-appended block of task-shared upload paths inside
-// the description, so re-uploads append under the same block.
+// UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
+// description, so re-uploads append under the same block instead of adding a new header.
 const UPLOAD_MARKER = "[Uploaded Files (Task Workspace Paths)]";
 
-// appendUploads folds newly-uploaded task-workspace paths into the description as a
-// Bash-friendly manifest. Keeps one marked block:
+// appendUploads folds the future task-workspace paths into the description as a
+// Bash-friendly manifest. Drafts are adopted into tasks/<id>/main/uploads before
+// agents launch, so ../main/uploads works from each intent directory. Keeps one marked block:
 // first upload adds the header, later uploads append bullets under it. Each file comes
 // in as an already-rendered "- <path> (<size>)" line, so this file needs no formatter.
 export function appendUploads(desc: string, lines: string[]): string {
