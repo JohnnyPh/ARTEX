@@ -81,3 +81,14 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		t.Fatalf("worker without proxy must NOT inject trafficTool: %q", noProxy)
 	}
 }
+func TestReporterAndRetesterHaveRestorableDefaults(t *testing.T) {
+	seeds := BuiltinPromptSeeds()
+	for key, want := range map[string]string{
+		"reporter": ReporterDefaultPrompt,
+		"retester": RetesterDefaultPrompt,
+	} {
+		if got := seeds[key]; got != want || got == "" {
+			t.Fatalf("%s built-in prompt seed is not restorable", key)
+		}
+	}
+}
