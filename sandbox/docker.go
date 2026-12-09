@@ -60,6 +60,10 @@ type taskContainers struct {
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
+	// execGate lets ordinary commands and task MCP calls run concurrently while
+	// making a scope or recorder topology refresh wait until all in-flight users
+	// have released the shared proxy and worker topology.
+	execGate sync.RWMutex
 }
 
 // cleanupTimeout bounds Docker calls that must still complete after the
@@ -723,19 +727,74 @@ func scopeFingerprint(domains, cidrs []string) string {
 	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic bool) (*taskContainers, error) {
+var errTaskTopologyRefresh = errors.New("task container topology requires reconciliation")
+
+func (b *DockerBackend) taskForRun(taskID string) *taskContainers {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	tc := b.tasks[taskID]
 	if tc == nil {
 		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
 		b.tasks[taskID] = tc
 	}
-	b.mu.Unlock()
-	return b.ensureTaskState(ctx, tc, scopeDomains, scopeCIDRs, &recordTraffic, nil)
+	return tc
+}
+
+func (b *DockerBackend) taskTopologyNeedsRefresh(tc *taskContainers, scopeDomains, scopeCIDRs []string, recordTraffic *bool) bool {
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	recorderEnabled := tc.recorderID != ""
+	if recordTraffic != nil {
+		recorderEnabled = b.cfg.RecorderEnabled && *recordTraffic
+	}
+	return tc.scopeHash != scopeFingerprint(scopeDomains, scopeCIDRs) ||
+		tc.proxyID == "" || tc.workerID == "" ||
+		recorderEnabled != (tc.recorderID != "")
+}
+
+// lockTaskTopology keeps a task's shared worker/proxy topology stable for one
+// command or MCP call. Healthy same-scope users share the read lock; only a
+// topology repair or policy refresh takes the exclusive lock.
+func (b *DockerBackend) lockTaskTopology(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, recordTraffic *bool, epoch *uint64) (*taskContainers, func(), error) {
+	exclusive := b.taskTopologyNeedsRefresh(tc, scopeDomains, scopeCIDRs, recordTraffic)
+	if exclusive {
+		tc.execGate.Lock()
+	} else {
+		tc.execGate.RLock()
+	}
+	unlock := func() {
+		if exclusive {
+			tc.execGate.Unlock()
+		} else {
+			tc.execGate.RUnlock()
+		}
+	}
+
+	ready, err := b.ensureTaskState(ctx, tc, scopeDomains, scopeCIDRs, recordTraffic, epoch, exclusive)
+	if errors.Is(err, errTaskTopologyRefresh) && !exclusive {
+		unlock()
+		exclusive = true
+		tc.execGate.Lock()
+		ready, err = b.ensureTaskState(ctx, tc, scopeDomains, scopeCIDRs, recordTraffic, epoch, true)
+	}
+	if err != nil {
+		unlock()
+		return nil, nil, err
+	}
+	return ready, unlock, nil
+}
+
+func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, recordTraffic bool) (*taskContainers, error) {
+	tc, unlock, err := b.lockTaskTopology(ctx, b.taskForRun(taskID), scopeDomains, scopeCIDRs, &recordTraffic, nil)
+	if err != nil {
+		return nil, err
+	}
+	unlock()
+	return tc, nil
 }
 
 // MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
-func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, recordTraffic *bool, epoch *uint64) (*taskContainers, error) {
+func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, recordTraffic *bool, epoch *uint64, allowReconcile bool) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	// Delete may have completed while this request waited for the lifecycle lock.
@@ -761,26 +820,38 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
-		if !proxyOK && tc.proxyID != "" {
-			b.removeContainer(ctx, tc.proxyID)
-			tc.proxyID = ""
-		}
 		recorderOK := !recorderEnabled && tc.recorderID == ""
 		if recorderEnabled {
 			recorderOK = tc.recorderID != "" && b.startContainer(ctx, tc.recorderID) == nil && b.waitContainerHealthy(ctx, tc.recorderID, 20*time.Second) == nil
-			if !recorderOK && tc.recorderID != "" {
-				_ = b.removeContainer(ctx, tc.recorderID)
-				tc.recorderID = ""
-			}
 		}
-		if proxyOK && recorderOK {
-			if err := b.ensureWorkerStarted(ctx, tc); err != nil {
+		workerOK := tc.workerID != "" && b.startContainer(ctx, tc.workerID) == nil
+		if proxyOK && recorderOK && workerOK {
+			return tc, nil
+		}
+		if !allowReconcile {
+			return nil, errTaskTopologyRefresh
+		}
+		if !proxyOK && tc.proxyID != "" {
+			if err := b.removeContainer(ctx, tc.proxyID); err != nil {
 				return nil, err
 			}
-			if tc.workerID != "" {
-				return tc, nil
-			}
+			tc.proxyID = ""
 		}
+		if !recorderOK && tc.recorderID != "" {
+			if err := b.removeContainer(ctx, tc.recorderID); err != nil {
+				return nil, err
+			}
+			tc.recorderID = ""
+		}
+		if !workerOK && tc.workerID != "" {
+			if err := b.removeContainer(ctx, tc.workerID); err != nil {
+				return nil, err
+			}
+			tc.workerID = ""
+		}
+	}
+	if !allowReconcile {
+		return nil, errTaskTopologyRefresh
 	}
 
 	// Prepare per-task workspace directory (owned by 10001:10001 when running as root)
@@ -1057,10 +1128,11 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
-	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.RecordTraffic)
+	tc, unlock, err := b.lockTaskTopology(ctx, b.taskForRun(taskID), req.ScopeDomains, req.ScopeCIDRs, &req.RecordTraffic, nil)
 	if err != nil {
 		return ExecResponse{}, err
 	}
+	defer unlock()
 	tc.cleanupMu.Lock()
 	workerID := tc.workerID
 	tc.cleanupMu.Unlock()
