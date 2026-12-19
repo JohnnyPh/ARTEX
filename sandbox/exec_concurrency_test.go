@@ -73,7 +73,7 @@ func TestExecTimeoutStopsSiblingsButPreservesOtherTask(t *testing.T) {
 	b := newFakeDockerBackend(t, f)
 	a := seedTask(b, "a", "worker-a", "proxy-a", "net-a")
 	other := seedTask(b, "b", "worker-b", "proxy-b", "net-b")
-	a.scopeHash = scopeFingerprint(nil, nil)
+	a.scopeHash = scopeFingerprint(nil, nil, nil)
 	other.scopeHash = a.scopeHash
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -153,20 +153,19 @@ func TestScopeRefreshWaitsForInflightExec(t *testing.T) {
 		case r.Method == http.MethodGet && p == "/networks/artex-task-31":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Internal": true,
+				"Driver":   "bridge",
 				"Labels":   map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "31"},
+				"Options": map[string]string{
+					bridgeIPv4Mode: "isolated", bridgeIPv6Mode: "isolated", bridgeInhibitIPv4: "true",
+				},
 			})
 		case r.Method == http.MethodGet && p == "/networks/egress-net":
 			_, _ = w.Write([]byte("{}"))
 		case r.Method == http.MethodGet && p == "/networks":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{
-					"Name":   "egress-net",
-					"Driver": "bridge",
-					"IPAM": map[string]any{"Config": []map[string]string{
-						{"Subnet": "172.20.0.0/16", "Gateway": "172.20.0.1"},
-					}},
-				},
-			})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"Name": "egress-net", "Driver": "bridge",
+				"IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.20.0.0/16", "Gateway": "172.20.0.1"}}},
+			}})
 		case r.Method == http.MethodDelete && p == "/containers/artex-egress-31":
 			deletedOnce.Do(func() { close(proxyDelete) })
 			w.WriteHeader(http.StatusNoContent)
@@ -201,7 +200,7 @@ func TestScopeRefreshWaitsForInflightExec(t *testing.T) {
 	})
 	b := newFakeDockerBackend(t, f)
 	tc := seedTask(b, "31", "worker-31", "proxy-31", "artex-task-31")
-	tc.scopeHash = scopeFingerprint(nil, nil)
+	tc.scopeHash = scopeFingerprint(nil, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -262,7 +261,7 @@ func TestEnsureTaskDoesNotRecreateDuringDelete(t *testing.T) {
 	})
 	b := newFakeDockerBackend(t, f)
 	tc := seedTask(b, "t1", "worker-1", "proxy-1", "net-1")
-	tc.scopeHash = scopeFingerprint(nil, nil)
+	tc.scopeHash = scopeFingerprint(nil, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var releaseOnce sync.Once
@@ -272,7 +271,7 @@ func TestEnsureTaskDoesNotRecreateDuringDelete(t *testing.T) {
 	go func() { deleteDone <- b.Delete(ctx, "t1") }()
 	waitSignal(t, ctx, deleting)
 	ensureDone := make(chan error, 1)
-	go func() { _, err := b.ensureTask(ctx, "t1", nil, nil, false); ensureDone <- err }()
+	go func() { _, err := b.ensureTask(ctx, "t1", nil, nil, nil); ensureDone <- err }()
 	select {
 	case <-creationAttempt:
 		t.Fatal("ensureTask contacted Docker while Delete held the worker")

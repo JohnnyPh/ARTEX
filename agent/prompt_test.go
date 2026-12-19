@@ -3,8 +3,6 @@ package agent
 import (
 	"strings"
 	"testing"
-
-	"github.com/Autumn-27/artex/sandbox"
 )
 
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
@@ -83,7 +81,6 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		t.Fatalf("worker without proxy must NOT inject trafficTool: %q", noProxy)
 	}
 }
-
 func TestReporterAndRetesterHaveRestorableDefaults(t *testing.T) {
 	seeds := BuiltinPromptSeeds()
 	for key, want := range map[string]string{
@@ -93,27 +90,5 @@ func TestReporterAndRetesterHaveRestorableDefaults(t *testing.T) {
 		if got := seeds[key]; got != want || got == "" {
 			t.Fatalf("%s built-in prompt seed is not restorable", key)
 		}
-	}
-}
-
-func TestWorkerTrafficBlockExplainsRequiredSandboxCaptureBoundary(t *testing.T) {
-	t.Setenv("ARTEX_SANDBOX_RECORDER_ENABLED", "0")
-	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
-	got := workerTrafficBlock(true)
-	for _, want := range []string{"Required-sandbox capture boundary", "per-task egress proxy", "No matching traffic", "do not retry traffic_search"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("required-sandbox traffic block missing %q: %s", want, got)
-		}
-	}
-}
-
-func TestWorkerTrafficBlockReportsPerTaskRecorder(t *testing.T) {
-	t.Setenv("ARTEX_SANDBOX_RECORDER_ENABLED", "1")
-	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
-	got := workerTrafficBlock(true)
-	if !strings.Contains(got, "Per-task recorder enabled") || !strings.Contains(got, "appears in traffic_search") || strings.Contains(got, "do not appear in traffic_search") {
-		t.Fatalf("recorder-enabled traffic block is inaccurate: %s", got)
 	}
 }

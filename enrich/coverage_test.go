@@ -220,6 +220,24 @@ func TestOnCooldown(t *testing.T) {
 	}
 }
 
+func TestOnCooldownScopesByTaskID(t *testing.T) {
+	e := &Engine{jobs: make(chan job, 8), closed: make(chan struct{})}
+	jA := job{kind: jobHTTP, id: 77, arg: "http://example.test/a", taskID: 1}
+	jB := job{kind: jobHTTP, id: 77, arg: "http://example.test/a", taskID: 2}
+	if e.onCooldown(jA) {
+		t.Fatal("first task should not be on cooldown")
+	}
+	if !e.onCooldown(jA) {
+		t.Fatal("same task should be on cooldown")
+	}
+	if e.onCooldown(jB) {
+		t.Fatal("a different task should not inherit the previous task's cooldown")
+	}
+	if !e.onCooldown(jB) {
+		t.Fatal("second task should be on cooldown after its own run")
+	}
+}
+
 func TestOnCooldownExpires(t *testing.T) {
 	e := &Engine{jobs: make(chan job, 8), closed: make(chan struct{})}
 	j := job{kind: jobDNS, id: 1, arg: "test.com"}
@@ -254,28 +272,31 @@ func TestCloseIdempotent(t *testing.T) {
 // Public methods: ResolveDomain, ProbeSite
 // ---------------------------------------------------------------------------
 
+// jobCtxKey marks the context a job is queued under: the job keeps its values.
+type jobCtxKey struct{}
+
 func TestResolveDomainEnqueues(t *testing.T) {
 	e := &Engine{jobs: make(chan job, 8), closed: make(chan struct{})}
-	ctx := context.Background()
+	ctx := context.WithValue(context.Background(), jobCtxKey{}, "scope")
 	e.ResolveDomain(ctx, 1, "example.com")
 	if len(e.jobs) != 1 {
 		t.Error("ResolveDomain should enqueue one job")
 	}
 	j := <-e.jobs
-	if j.kind != jobDNS || j.id != 1 || j.arg != "example.com" || j.ctx != ctx {
+	if j.kind != jobDNS || j.id != 1 || j.arg != "example.com" || j.ctx.Value(jobCtxKey{}) != "scope" {
 		t.Errorf("unexpected job: %+v", j)
 	}
 }
 
 func TestProbeSiteEnqueues(t *testing.T) {
 	e := &Engine{jobs: make(chan job, 8), closed: make(chan struct{})}
-	ctx := context.Background()
+	ctx := context.WithValue(context.Background(), jobCtxKey{}, "scope")
 	e.ProbeSite(ctx, 2, "https://example.com")
 	if len(e.jobs) != 1 {
 		t.Error("ProbeSite should enqueue one job")
 	}
 	j := <-e.jobs
-	if j.kind != jobHTTP || j.id != 2 || j.arg != "https://example.com" || j.ctx != ctx {
+	if j.kind != jobHTTP || j.id != 2 || j.arg != "https://example.com" || j.ctx.Value(jobCtxKey{}) != "scope" {
 		t.Errorf("unexpected job: %+v", j)
 	}
 }

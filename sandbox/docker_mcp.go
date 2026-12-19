@@ -36,18 +36,21 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
-		tc = &taskContainers{taskID: taskID}
+		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
 		b.tasks[taskID] = tc
 	}
 	epoch := tc.mcpEpoch
 	b.mu.Unlock()
-	// MCP setup must preserve the capture topology selected by the task's Bash
-	// execution. A task-local MCP has no authority to enable or disable it.
-	if _, unlock, err := b.lockTaskTopology(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, nil, &epoch); err != nil {
+	// The request's block rules are part of the proxy policy, as for Exec: a
+	// call without them would replace the task's proxy by one with no rule.
+	if _, unlock, err := b.lockTaskTopology(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, nil); err != nil {
 		return out, err
 	} else {
 		defer unlock()
 	}
+	// The rules are the proxy's; the bridge in the MCP container has no use
+	// for them.
+	req.DenyRules = nil
 	tc.cleanupMu.Lock()
 	if tc.mcps == nil {
 		tc.mcps = make(map[string]*mcpContainer)
@@ -77,10 +80,13 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 		return b.removeMCP(ctx, m, id)
 	}
 	raw, _ := json.Marshal(req)
+	// No policy mode: MCP containers are administrator-supplied images with
+	// their own mounts, and an older bridge image carries a wrapper that would
+	// reject the flag. They keep the argv they were built for.
 	res, err := b.execContainer(ctx, id, ExecRequest{
 		Argv:    append([]string{MCPBridge, "--call"}, mcpPayloadArgs(raw)...),
 		Workdir: "/workspace", TimeoutMS: req.TimeoutMS + 10000,
-	}, cleanup)
+	}, cleanup, "")
 	if err != nil {
 		cleanupErr := cleanup(ctx)
 		out.Reset = cleanupErr == nil
@@ -97,6 +103,23 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	return out, nil
 }
 
+// mcpContainerEnv is the environment of a task's MCP container. The egress
+// proxy is exported as HTTP(S)_PROXY only: ALL_PROXY is curl's spelling of a
+// SOCKS5 default (socks5h), and a client that reads it for every scheme breaks
+// on it. Chromium takes all_proxy in preference to HTTP_PROXY and cannot parse
+// the `socks5h` scheme, so every navigation in the shared browser failed with
+// net::ERR_EMPTY_RESPONSE. An MCP server that needs SOCKS sets it in its
+// administrator profile.
+func mcpContainerEnv(proxy string) []string {
+	env := []string{
+		"HOME=/home/exec", "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix, "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		env = append(env, key+"=http://"+proxy+":3128")
+	}
+	return append(env, "NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1")
+}
 func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name string, m *mcpContainer, p MCPProfile, epoch uint64) (string, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -120,15 +143,12 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 		}
 		m.id = ""
 	}
-	proxy := "artex-egress-" + tc.taskID
-	env := []string{
-		"HOME=/home/exec", "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix, "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
+	proxy := ProxyName(tc.taskID)
+	env := mcpContainerEnv(proxy)
+	if len(b.cfg.ADBAllowEndpoints) > 0 {
+		socksURL := fmt.Sprintf("socks5h://%s:%d", proxy, DefaultSocksPort)
+		env = append(env, adbClientEnv(b.cfg.ADBAllowEndpoints[0], socksURL, b.cfg.ADBSerial)...)
 	}
-	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-		env = append(env, key+"=http://"+proxy+":3128")
-	}
-	env = append(env, "ALL_PROXY=socks5h://"+proxy+":1080", "all_proxy=socks5h://"+proxy+":1080", "NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1")
 	// The bridge applies only the administrator's explicit process environment.
 	containerName := mcpContainerName(tc.taskID, name)
 	id, err := b.createContainer(ctx, containerName, map[string]any{

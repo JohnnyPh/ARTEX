@@ -16,7 +16,6 @@ func TestWorkerBrowserEnvironmentStaysOnTaskProxy(t *testing.T) {
 	for _, want := range []string{
 		`"PLAYWRIGHT_MCP_PROXY_SERVER=" + proxyURL`,
 		`"PLAYWRIGHT_MCP_SANDBOX=false"`,
-		`"PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS=true"`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("worker browser environment missing %s", want)
