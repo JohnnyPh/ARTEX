@@ -89,7 +89,7 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
-		tc = &taskContainers{taskID: taskID}
+		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
 		b.tasks[taskID] = tc
 	}
 	epoch := tc.mcpEpoch
@@ -98,19 +98,20 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	// as for Exec: a call without them would replace the task's proxy by one
 	// with no rule or no recording chain.
 	capture := req.Capture != nil
-	if capture && b.cfg.CaptureUpstream != "" {
-		if err := b.writeCaptureCA(taskID, req.Capture.CACertPEM); err != nil {
-			return out, fmt.Errorf("write capture CA: %w", err)
-		}
-	}
 	capReq := &captureRequest{}
 	if capture {
 		capReq.on = true
 		capReq.token = req.Capture.Token
 	}
-	tc, err = b.ensureTaskStateCapture(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capReq)
+	tc, unlock, err := b.lockTaskTopology(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capReq)
 	if err != nil {
 		return out, err
+	}
+	defer unlock()
+	if capture && b.cfg.CaptureUpstream != "" {
+		if err := b.writeCaptureCA(taskID, req.Capture.CACertPEM); err != nil {
+			return out, fmt.Errorf("write capture CA: %w", err)
+		}
 	}
 	// The rules are the proxy's; the bridge in the MCP container has no use
 	// for them.
