@@ -54,6 +54,16 @@ func TestMCPWorkspacePathToolRewritesNestedTaskPaths(t *testing.T) {
 	}
 }
 
+func TestMCPWorkspacePathToolLeavesTaskScopedContainerPathsAlone(t *testing.T) {
+	inner := actool.Build(actool.Spec{Name: "mcp__rea__open_binary"})
+	if got := wrapMCPWorkspacePathTool(inner, true); got != inner {
+		t.Fatal("task-scoped stdio MCP was wrapped with panel path translation")
+	}
+	if _, ok := wrapMCPWorkspacePathTool(inner, false).(*mcpWorkspacePathTool); !ok {
+		t.Fatal("panel or remote MCP did not receive workspace path translation")
+	}
+}
+
 func TestMCPWorkspacePathToolRejectsEscapesAndMissingPaths(t *testing.T) {
 	root := t.TempDir()
 	taskDir := filepath.Join(root, "31")

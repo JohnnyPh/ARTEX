@@ -154,11 +154,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 						desc += sharedBrowserToolNote
 						tool = &sharedBrowserTool{CoreTool: t, b: browser, holder: browserHolder, label: browserLabel}
 					}
-					// A task worker sees its files at /workspace, while panel-hosted
-					// and remote-container MCP servers use the panel task path. Make
-					// that boundary transparent and confine every translation to the
-					// calling task before the MCP receives its input.
-					tool = &mcpWorkspacePathTool{CoreTool: tool}
+					// A task worker and a task-scoped stdio MCP container share the
+					// same /workspace mount. Panel-hosted and remote MCP servers use
+					// the panel task path instead. Translate only for the latter: a
+					// second translation for a task container turns a valid
+					// /workspace path into an inaccessible /app/data/tasks/<id> path.
+					tool = wrapMCPWorkspacePathTool(tool, !shared && sandboxBlocksStdioMCP(dial))
 					extra = append(extra, agent.DecorateTool(tool, desc, nil))
 					allNames = append(allNames, t.Name())
 					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
