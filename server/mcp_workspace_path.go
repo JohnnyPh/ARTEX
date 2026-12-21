@@ -20,6 +20,16 @@ import (
 // another task's path, and non-existent output paths fail closed.
 type mcpWorkspacePathTool struct{ actool.CoreTool }
 
+// wrapMCPWorkspacePathTool leaves task-scoped stdio MCP tools alone because
+// their container already shares the worker's /workspace mount. Other MCP
+// transports need the panel-side task path used by mcpWorkspacePathTool.
+func wrapMCPWorkspacePathTool(tool actool.CoreTool, taskScoped bool) actool.CoreTool {
+	if taskScoped {
+		return tool
+	}
+	return &mcpWorkspacePathTool{CoreTool: tool}
+}
+
 func (t *mcpWorkspacePathTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	info, ok := agent.SandboxRunInfoFromContext(ctx)
 	if !ok || strings.TrimSpace(info.TaskDir) == "" || !json.Valid(in) {
