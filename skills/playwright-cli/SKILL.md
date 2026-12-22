@@ -341,13 +341,7 @@ playwright-cli kill-all
 
 ## Installation
 
-If global `playwright-cli` command is not available, try a local version via `npx playwright cli`:
-
-```bash
-npx --no-install playwright --version
-```
-
-When a local project version is available, use `npx --no-install playwright cli`; otherwise use the preinstalled `playwright-cli` binary if present in the environment (`command -v playwright-cli`). Do not run `npm install -g` inside sandboxed worker containers (which do not ship Node/Playwright or allow global installs).
+The Docker sandbox image ships a reviewed, pinned `playwright-cli` and Chromium build. Use the preinstalled `playwright-cli` binary. Do not install or update browser packages at run time; if the command is missing, report the worker-image mismatch to the operator instead of downloading code into the task.
 
 ## Example: Form submission
 
