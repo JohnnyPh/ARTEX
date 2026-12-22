@@ -346,6 +346,29 @@ func taskScopeAllowedForTurbo(blockRules []AssetInterceptRule, kind, domain, net
 	}
 }
 
+// autoApproveScopeAllowed applies the operator's process-wide scope policy.
+// Unlike Turbo it does not require a pre-existing operator scope grant, but it
+// keeps every runner hard-deny and enabled global/task block rule fail-closed.
+func autoApproveScopeAllowed(q scopeQuerier, taskID int64, ts TaskScope, resolvedIPs []string) (bool, error) {
+	if q == nil || taskID <= 0 {
+		return false, nil
+	}
+	switch ts.Kind {
+	case "root_domain", "subdomain", "domain", "exact_host":
+	default:
+		return false, nil
+	}
+	var exists bool
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&exists); err != nil || !exists {
+		return false, err
+	}
+	blockRules, err := loadTaskBlockRules(q, taskID)
+	if err != nil {
+		return false, err
+	}
+	return taskScopeAllowedForTurbo(blockRules, ts.Kind, ts.Domain, ts.Net, ts.Value, resolvedIPs), nil
+}
+
 // operatorScopeGrants returns the entries the operator approved for a task: its
 // approved 'manual' task_scope rows (domains and CIDRs as egress entries, a
 // company as kind "company" with the company id, icp/keyword/app as
@@ -714,6 +737,9 @@ func turboCoversLockedContext(ctx context.Context, tx *sql.Tx, taskID int64, ts 
 // transaction cannot continue. A store without a transaction keeps the
 // unlocked check.
 func (s *AssetStore) shouldTurboPromote(taskID int64, ts TaskScope) (bool, error) {
+	if s != nil && s.db != nil && s.db.AutoApproveScope() {
+		return autoApproveScopeAllowed(s.scopeQuerier(), taskID, ts, nil)
+	}
 	if s.tx != nil {
 		return turboCovers(s.tx, taskID, ts, nil)
 	}
@@ -874,11 +900,11 @@ WHERE NOT task_scope.approved_by_operator OR task_scope.expanded`
 // promoteTargetForTurboTx records an approved Turbo target in task_scope so
 // sandbox egress allows it on the next refresh, while refusing hard-deny ranges,
 // asset block rules and any target outside the scope the operator approved.
-func promoteTargetForTurboTx(tx *sql.Tx, taskID int64, t *InterceptTarget) error {
-	return promoteTargetForTurboTxContext(context.Background(), tx, taskID, t)
+func promoteTargetForTurboTx(tx *sql.Tx, taskID int64, t *InterceptTarget, autoApproveScope bool) error {
+	return promoteTargetForTurboTxContext(context.Background(), tx, taskID, t, autoApproveScope)
 }
 
-func promoteTargetForTurboTxContext(ctx context.Context, tx *sql.Tx, taskID int64, t *InterceptTarget) error {
+func promoteTargetForTurboTxContext(ctx context.Context, tx *sql.Tx, taskID int64, t *InterceptTarget, autoApproveScope bool) error {
 	if taskID <= 0 || t == nil {
 		return nil
 	}
@@ -912,25 +938,41 @@ func promoteTargetForTurboTxContext(ctx context.Context, tx *sql.Tx, taskID int6
 			ApprovedByOperator: true,
 		}
 	} else if d := DomainKey(stripHostPort(rawHost)); d != "" {
+		kind := "subdomain"
+		reason := "Turbo approved target"
+		if autoApproveScope {
+			kind = "exact_host"
+			reason = "runtime scope policy approved target"
+		}
 		ts = TaskScope{
 			TaskID:             taskID,
-			Kind:               "subdomain",
+			Kind:               kind,
 			Domain:             d,
 			Source:             DecidedByTurbo,
-			Reason:             "Turbo approved target",
+			Reason:             reason,
 			ApprovedByOperator: true,
 		}
 	}
 	if ts.Kind == "" {
 		return nil
 	}
-	covered, err := turboCoversContext(ctx, tx, taskID, ts, t.ResolvedIPs)
+	var covered bool
+	var err error
+	if autoApproveScope {
+		covered, err = autoApproveScopeAllowed(tx, taskID, ts, t.ResolvedIPs)
+	} else {
+		covered, err = turboCoversContext(ctx, tx, taskID, ts, t.ResolvedIPs)
+	}
 	if err != nil {
 		return err
 	}
 	if !covered && t.Port > 0 && t.Port <= 65535 {
 		ts.Port = t.Port
-		covered, err = turboCoversContext(ctx, tx, taskID, ts, t.ResolvedIPs)
+		if autoApproveScope {
+			covered, err = autoApproveScopeAllowed(tx, taskID, ts, t.ResolvedIPs)
+		} else {
+			covered, err = turboCoversContext(ctx, tx, taskID, ts, t.ResolvedIPs)
+		}
 		if err != nil {
 			return err
 		}

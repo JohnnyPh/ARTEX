@@ -148,9 +148,10 @@ type DecoyTrafficChecker func(ctx context.Context, taskID int64, trafficIDs []st
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
 type DB struct {
 	*sql.DB
-	decoyChecker atomic.Pointer[DecoyTrafficChecker]
-	constraints  constraintRevisionState
-	puctSignals  atomic.Pointer[func(taskID int64) []PuctSignal] // see SetPuctSignals
+	decoyChecker     atomic.Pointer[DecoyTrafficChecker]
+	autoApproveScope atomic.Bool
+	constraints      constraintRevisionState
+	puctSignals      atomic.Pointer[func(taskID int64) []PuctSignal] // see SetPuctSignals
 }
 
 // SetDecoyTrafficChecker registers the traffic-backed decoy checker used when
@@ -175,6 +176,20 @@ func (d *DB) decoyTrafficChecker() DecoyTrafficChecker {
 		return *p
 	}
 	return nil
+}
+
+// SetAutoApproveScope enables the operator-configured runtime policy that
+// promotes newly discovered task scope after the normal hard-deny and block
+// rule checks. It is set once during server startup.
+func (d *DB) SetAutoApproveScope(enabled bool) {
+	if d != nil {
+		d.autoApproveScope.Store(enabled)
+	}
+}
+
+// AutoApproveScope reports the effective runtime scope policy.
+func (d *DB) AutoApproveScope() bool {
+	return d != nil && d.autoApproveScope.Load()
 }
 
 // ensureDatabase connects to the postgres system database and creates the target

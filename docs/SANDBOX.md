@@ -797,14 +797,22 @@ Enforcement and semantics:
 | `POST /api/tasks` (`TaskCreateOptions.CompanyIDs`, operator API) | `true` | Operator-selected companies at task creation |
 | `POST /api/tasks/{id}/scope` (`AddOperatorScope`) | `true` | Operator API/UI; promotes existing unapproved coverage row if present |
 | `POST /api/tasks/{id}/retarget` (`db.RetargetTask`) | `true` | Operator retarget to a newly provisioned target host |
-| `add_task_scope` (`AddAgentScope`) | `false` | Agent coverage-only (even if `source="manual"` is passed) |
-| `insert_assets`, worker intent target assets (`AddAutoScopeWithReason`) | `false`; `true` in a Turbo task only when `shouldTurboPromote` allows the row (it already falls inside the operator-approved scope, matches no block rule, and is not a hard-denied prefix such as loopback, link-local, or cloud metadata) | Auto-added (`source = 'auto'`), coverage-only unless Turbo promotes an entry already inside operator-approved scope: derived from an asset registered through `insert_assets` (by the agent directly or by an ingest tool such as `ingest_scan_output` or `ingest_bbot`) or from an asset a worker intent targets. `source = 'auto'` alone does not say how that asset was found; on a newly inserted row, `reason` names that asset and, for a worker, its intent. Existing rows keep their original `reason` |
+| `add_task_scope` (`AddAgentScope`) | `false` by default | Agent coverage-only (even if `source="manual"` is passed); may be promoted by Turbo within existing operator scope, or by the explicit `ARTEX_AUTO_APPROVE_SCOPE` policy after deny checks |
+| `insert_assets`, worker intent target assets (`AddAutoScopeWithReason`) | `false` by default; may become `true` through Turbo or `ARTEX_AUTO_APPROVE_SCOPE` after deny checks | Auto-added (`source = 'auto'`) from an agent, ingest tool, or worker intent. New rows record the source asset and intent in `reason`; existing rows retain their original reason. Without the optional promotion policies these rows remain coverage-only |
 | `spawn_task` (`CompanyScopeByAgent: true`) | `false`; `true` only for a company whose whole inventory the operator approved **and** the calling task is itself operator-approved for | Standing consent inherits only through the caller's trust boundary (#841); a spawn with no task caller (chat session, direct API) stays coverage-only pending operator confirmation (#830) |
 | Archive restore (`restoreTaskScopes`) | preserved (`false` if absent) | Post-0023 archives preserve `approved_by_operator`; legacy pre-0023 archives default to `false` (fail-closed — operators must re-approve scope rows before sandbox egress is granted). `reason` is restored as archived: when the restore gives an asset a new id, the id in an auto row's `reason` remains the archived one |
 
 ### Target-Gate Approval vs. Worker Egress (MVP Behavior)
 
 In `ARTEX_SANDBOX=required` mode, **target-gate approval only clears the tool-call approval gate; worker egress (as well as sandbox `WebFetch` and shared-browser navigation) still requires an operator-approved Task Scope entry (`POST /api/tasks/{id}/scope`) or a task allow rule.**
+
+An operator may opt into unattended runtime scope approval with
+`ARTEX_AUTO_APPROVE_SCOPE=true`. With that policy enabled, newly discovered
+agent/asset domain scope is promoted immediately, and a Turbo-approved target
+is granted as an exact host. IP/CIDR, company, app, keyword, and ICP scope keep
+their normal approval flow. The policy does not override runner hard-deny ranges,
+enabled global asset block rules, or enabled task block rules. The default is
+`false`, preserving the approval separation described below.
 
 This behavior is surfaced explicitly rather than failing silently:
 - Approving a pending target-gate request via `POST /api/intercept/pending/{id}/decide` or `POST /api/intercept/pending/batch-decide` includes `sandbox_egress_note` in the JSON response when `ARTEX_SANDBOX=required`.

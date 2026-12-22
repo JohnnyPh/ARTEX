@@ -926,6 +926,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetPassiveSignals(passiveSignals) // zero-token passive leads from recorded traffic on declared scope hosts
 	pl.SetProxyStacks(proxyStacks)       // field-aware passive proxy-stack topology on declared scope assets
 	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetWorkerCapacity(s.engine.WorkerCapacity)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // operation-constraint injection into the planner (configurable, on by default)

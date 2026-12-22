@@ -566,7 +566,7 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 			}
 		}
 		if turbo && scope.TaskID > 0 {
-			if err = promoteTargetForTurboTxContext(ctx, tx, scope.TaskID, &audit.Targets[0]); err != nil {
+			if err = promoteTargetForTurboTxContext(ctx, tx, scope.TaskID, &audit.Targets[0], d.AutoApproveScope()); err != nil {
 				return nil, false, err
 			}
 		}
