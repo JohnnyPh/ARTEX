@@ -1459,7 +1459,20 @@ export function SessionsTab({
     const text = input.trim();
     const atts = attachments;
     if (side.handleCommand(text, () => dispatch({ type: "inputChanged", input: "" }))) return;
-    if ((!text && atts.length === 0) || sending || mainBusy) return;
+    if ((!text && atts.length === 0) || sending) return;
+    if (mainBusy) {
+      if (!text || atts.length > 0) return;
+      const requestId = newWorkerMessageRequestID();
+      dispatch({ type: "messageSendStarted" });
+      api
+        .steerTaskAgent(taskId, "mainagent", text, requestId)
+        .catch((e) => {
+          dispatch({ type: "messageSendFailed", input: text, attachments: atts });
+          toast.error(t("Send failed: {error}", { error: (e as Error).message || t("please retry later") }));
+        })
+        .finally(() => dispatch({ type: "request/finished", key: "send" }));
+      return;
+    }
     // No optimistic echo: the backend persists+broadcasts the human turn before it
     // returns, so it streams back over SSE (worker="mainagent") with its real DB
     // seq — the transcript renders it from server data like every other step. Clear
@@ -1483,21 +1496,33 @@ export function SessionsTab({
     const intentId = active.intent_id;
     const message = workerMessage.trim();
     if (side.handleCommand(message, () => dispatch({ type: "workerSideQuestionSent" }))) return;
-    if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
+    const steerPlanner = active.role === "planner";
+    const steerWorker = active.role === "worker" && active.status === "running";
+    const resumeWorker = active.role === "worker" && active.status === "paused";
+    if (
+      active.inherited ||
+      workerMessageSending ||
+      !message ||
+      (!steerPlanner && !steerWorker && !resumeWorker) ||
+      ((steerWorker || resumeWorker) && !intentId)
+    )
+      return;
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
       toast.error(t("Messages cannot exceed {count} characters", { count: MAX_WORKER_MESSAGE_CHARS }));
       return;
     }
     const requestId = workerMessageRequestId || newWorkerMessageRequestID();
     dispatch({ type: "workerMessageSendStarted", requestId });
-    api
-      .sendWorkerMessage(taskId, intentId, message, requestId)
+    const request = resumeWorker
+      ? api.sendWorkerMessage(taskId, intentId!, message, requestId)
+      : api.steerTaskAgent(taskId, steerPlanner ? "planner" : "worker", message, requestId, intentId);
+    request
       .then((result) => {
-        // The server records the user turn and streams the run over SSE, so there is
-        // no optimistic insert: the message and the continuation arrive live.
-        patchIntentState(intentId, result.state);
+        if (resumeWorker && "state" in result) patchIntentState(intentId!, result.state);
         dispatch({ type: "workerMessageSent" });
-        toast.success(t("Message sent to Worker #{id}; execution resumed immediately", { id: intentId }));
+        if (resumeWorker) {
+          toast.success(t("Message sent to Worker #{id}; execution resumed immediately", { id: intentId! }));
+        }
       })
       .catch((error) => {
         toast.error(t("Send failed: {error}", { error: (error as Error).message || t("please retry later") }));
@@ -1944,7 +1969,7 @@ export function SessionsTab({
                     aria-label={t("Message the main agent")}
                     placeholder={
                       mainBusy
-                        ? t("The main agent is running; type /btw to ask a side question…")
+                        ? t("The main agent is running; send an owner instruction to steer its next action…")
                         : t("Message the main agent; @ to reference findings, assets, and more…")
                     }
                     value={input}
@@ -1968,8 +1993,8 @@ export function SessionsTab({
                     >
                       {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
                     </InputGroupButton>
-                    {mainBusy && isBtwCommand(input) && (
-                      <InputGroupButton size="icon-xs" onClick={send} aria-label={t("Send side question")}>
+                    {mainBusy && input.trim() && attachments.length === 0 && (
+                      <InputGroupButton size="icon-xs" onClick={send} aria-label={t("Send message")}>
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}
@@ -2001,19 +2026,28 @@ export function SessionsTab({
                   </InputGroupAddon>
                 </InputGroup>
               </div>
-            ) : active.role === "worker" &&
-              !active.inherited &&
-              !active.synthetic &&
-              (active.status === "running" || active.status === "paused") ? (
+            ) : active.role === "planner" ||
+              (active.role === "worker" &&
+                !active.inherited &&
+                !active.synthetic &&
+                (active.status === "running" || active.status === "paused")) ? (
               <div className="border-t p-3">
                 <InputGroup className="min-h-9 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
                     rows={1}
-                    aria-label={t("Message Worker #{id}", { id: active.intent_id ?? "" })}
-                    placeholder={t("Message Worker #{id}; @ to reference records and adjust execution direction…", {
-                      id: active.intent_id ?? "",
-                    })}
+                    aria-label={
+                      active.role === "planner"
+                        ? t("Message the Planner")
+                        : t("Message Worker #{id}", { id: active.intent_id ?? "" })
+                    }
+                    placeholder={
+                      active.role === "planner"
+                        ? t("Steer the Planner; the instruction is applied before its next action…")
+                        : t("Message Worker #{id}; @ to reference records and adjust execution direction…", {
+                            id: active.intent_id ?? "",
+                          })
+                    }
                     value={workerMessage}
                     onValueChange={(value) => dispatch({ type: "workerMessageChanged", message: value })}
                     onKeyDown={(event) => {
@@ -2034,28 +2068,7 @@ export function SessionsTab({
                     >
                       {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
                     </span>
-                    {active.status === "running" && isBtwCommand(workerMessage) && (
-                      <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label={t("Send side question")}>
-                        <ArrowUpIcon />
-                      </InputGroupButton>
-                    )}
-                    {active.status === "running" ? (
-                      <InputGroupButton
-                        className="ms-auto"
-                        size="icon-xs"
-                        variant="destructive"
-                        onClick={() => void controlWorker(active, "pause")}
-                        disabled={controllingIntent === active.intent_id}
-                        title={t("Pause current worker")}
-                        aria-label={t("Pause current worker")}
-                      >
-                        {controllingIntent === active.intent_id ? (
-                          <Loader2Icon className="animate-spin" />
-                        ) : (
-                          <SquareIcon />
-                        )}
-                      </InputGroupButton>
-                    ) : (
+                    {active.role === "worker" && active.status === "paused" ? (
                       <>
                         <InputGroupButton
                           className="ms-auto"
@@ -2073,6 +2086,41 @@ export function SessionsTab({
                           )}
                         </InputGroupButton>
                         <InputGroupButton
+                          size="icon-xs"
+                          variant="default"
+                          onClick={sendWorkerChat}
+                          disabled={
+                            workerMessageSending ||
+                            !workerMessage.trim() ||
+                            workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
+                          }
+                          title={t("Send message")}
+                          aria-label={t("Send message")}
+                        >
+                          {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
+                        </InputGroupButton>
+                      </>
+                    ) : (
+                      <>
+                        {active.role === "worker" && (
+                          <InputGroupButton
+                            className="ms-auto"
+                            size="icon-xs"
+                            variant="destructive"
+                            onClick={() => void controlWorker(active, "pause")}
+                            disabled={controllingIntent === active.intent_id}
+                            title={t("Pause current worker")}
+                            aria-label={t("Pause current worker")}
+                          >
+                            {controllingIntent === active.intent_id ? (
+                              <Loader2Icon className="animate-spin" />
+                            ) : (
+                              <SquareIcon />
+                            )}
+                          </InputGroupButton>
+                        )}
+                        <InputGroupButton
+                          className={active.role === "planner" ? "ms-auto" : undefined}
                           size="icon-xs"
                           variant="default"
                           onClick={sendWorkerChat}
