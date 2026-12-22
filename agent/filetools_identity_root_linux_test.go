@@ -139,6 +139,34 @@ func TestFileToolsRunAsExecutorAsRoot(t *testing.T) {
 	}
 }
 
+// A hardened deployment makes the data root traversable but not listable by the
+// executor (0710 root:<executor>). The file tools must still reach a known,
+// confined run directory without granting the executor read access to /app/data.
+func TestFileToolsUseTraversableNonListableDataRootAsRoot(t *testing.T) {
+	f := newFileIdentityFixture(t)
+	if err := os.Chown(f.base, 0, testExecID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f.base, 0o710); err != nil {
+		t.Fatal(err)
+	}
+	SetFileToolIdentity(&FileToolIdentity{UID: testExecID, GID: testExecID})
+
+	if res := f.call(t, "Read", map[string]any{"file_path": filepath.Join(f.work, "shared.txt")}); res.IsError || !strings.Contains(res.Flatten(), "hello shared") {
+		t.Fatalf("Read through 0710 data root: %s", res.Flatten())
+	}
+	created := filepath.Join(f.work, "nested", "made.txt")
+	if res := f.call(t, "Write", map[string]any{"file_path": created, "content": "safe\n"}); res.IsError {
+		t.Fatalf("Write through 0710 data root: %s", res.Flatten())
+	}
+	if b, err := os.ReadFile(created); err != nil || string(b) != "safe\n" {
+		t.Fatalf("created file=%q err=%v", b, err)
+	}
+	if res := f.call(t, "Read", map[string]any{"file_path": "root-only.txt"}); !res.IsError || !strings.Contains(res.Flatten(), "permission denied") {
+		t.Fatalf("pre-opening the run root bypassed executor file permissions: %s", res.Flatten())
+	}
+}
+
 // The ingest tools open the agent's file the same way.
 func TestIngestOpenRunsAsExecutorAsRoot(t *testing.T) {
 	f := newFileIdentityFixture(t)

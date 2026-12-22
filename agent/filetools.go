@@ -71,20 +71,26 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 	if tc != nil {
 		dir = tc.WorkingDir
 	}
+	// Resolve and open the already-confined run root with the server identity.
+	// A hardened data root may intentionally be 0710 root:<executor>: the executor
+	// can traverse it to a known run directory but cannot list/open the data root
+	// itself. os.OpenRoot(base) needs read permission, so doing this after setfsuid
+	// incorrectly rejects that secure layout. The returned descriptor is rooted at
+	// the validated run directory; every model-selected path operation below still
+	// runs with the executor identity and cannot escape that descriptor.
+	w, oerr := openWorkRoot(t.base, dir)
+	if oerr != nil {
+		return actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), oerr)), nil
+	}
+	defer w.Close()
 	var (
 		res     actool.Result
 		err     error
 		capture bool
 	)
-	// Every file system access of the call, from opening the working directory on,
-	// runs as the executor when the privilege drop is active (filetools_identity.go).
+	// Every model-selected operation below the pre-opened run root runs as the
+	// executor when the privilege drop is active (filetools_identity.go).
 	idErr := RunAsFileToolIdentity(func() {
-		w, oerr := openWorkRoot(t.base, dir)
-		if oerr != nil {
-			res = actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), oerr))
-			return
-		}
-		defer w.Close()
 		res, err = t.run(w, in, tc)
 		capture = w.captured
 	})
