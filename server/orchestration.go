@@ -625,6 +625,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAutoDefaultBindings()
 	s.seedAutoGoalConstraintBindings()
 	s.seedPlannerDefaultBindings()
+	s.seedWorkControlBindings()
 	s.seedPlannerListAssetsBinding()
 	s.seedCompanyScopeRebind()
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
@@ -635,6 +636,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operation constraints" step → old DBs append a new default version (one-time)
 	s.reseedMainAgentPrompt()         // mainagent prompt updated to orchestration-only (no shell/file/HTTP tools) → old DBs append a new default version (one-time)
+	s.reseedMainAgentControlPrompt()  // default mainagent prompt gains explicit kill_work guidance without replacing customized prompts
 	s.reseedAutoPrompt()              // auto prompt hardened with explicit spawn_task(seed_first_intent=true) dispatch rules (one-time)
 	s.reseedPlannerPrompt()           // planner prompt: rewrites the "zero intents" justification rules + adds quantitative acceptance checks (one-time)
 	s.reseedWorkerPrompt()            // worker prompt: evidence quotes output lines only, the command goes in detail (one-time)
@@ -862,6 +864,33 @@ func (s *Server) reseedMainAgentPrompt() {
 	log.Printf("[prompts] mainagent prompt: appended a new default version (orchestration-only rules, one-time)")
 }
 
+// reseedMainAgentControlPrompt updates only an untouched prior default. A user
+// customized prompt is left byte-for-byte unchanged; the kill_work tool remains
+// available through its binding and self-description.
+func (s *Server) reseedMainAgentControlPrompt() {
+	const flag = "mainagent_prompt_work_control_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	a, err := s.m.pg.GetAgentByKey("mainagent")
+	if err != nil || a == nil {
+		return
+	}
+	tmpl := agent.BuiltinPromptSeeds()["mainagent"]
+	const added = "\n   - The human wants to stop a running intent entirely → inspect it with get_worker_output, then use kill_work. Use add_intent to start replacement work only when the human asks for a replacement direction."
+	previous := strings.Replace(tmpl, added, "", 1)
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || cur != previous {
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+		log.Printf("[prompts] failed to add mainagent work-control guidance: %v", err)
+		return
+	}
+	log.Printf("[prompts] mainagent prompt: appended the work-control default (one-time)")
+}
+
 // reseedAutoPrompt refreshes the Auto agent prompt to the hardened orchestration
 // default on existing DBs (once per flag; old versions remain in prompt history).
 func (s *Server) reseedAutoPrompt() {
@@ -1080,6 +1109,24 @@ func (s *Server) seedPlannerDefaultBindings() {
 	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"report_finding"}); err != nil {
 		log.Printf("[planner] report_finding default binding failed: %v", err)
 		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedWorkControlBindings upgrades existing databases to the current built-in
+// control surface. Fresh databases already receive these bindings from
+// PlannerTools/MainAgentTools; this migration changes only the requested
+// planner/mainagent memberships and leaves every other tool binding untouched.
+func (s *Server) seedWorkControlBindings() {
+	const flag = "planner_main_work_control_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	for _, agentKey := range []string{"planner", "mainagent"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"add_intent", "steer_work", "kill_work"}); err != nil {
+			log.Printf("[%s] work-control default bindings failed: %v", agentKey, err)
+			return
+		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }

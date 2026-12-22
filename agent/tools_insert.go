@@ -834,9 +834,9 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.networkAccess(), t.pathAccess(), t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
-		// steer_work: the human can inject a course-correction instruction into a running
-		// intent (work) in real time (no interruption, no lost progress).
-		t.steerWorkTool(),
+		// The human-facing main agent can start work with add_intent, course-correct it
+		// with steer_work, or stop it with kill_work.
+		t.killWorkTool(), t.steerWorkTool(),
 		// set_goals: the human can add a new final goal to this task at runtime (the
 		// planner re-judges completion accordingly).
 		t.setGoals(),

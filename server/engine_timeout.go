@@ -508,7 +508,11 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool,
 	fctx = e.plannerGateContext(fctx, t, 0)
 	e.BeginLLMCall(t.ID)
 	triggers := e.filterStaleTransientHints(t.drainTriggers())
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+	plannerHooks := steerHooks{
+		inner:      t.TargetGuard.Hooks(),
+		ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+	}
+	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, plannerHooks, emit)
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)

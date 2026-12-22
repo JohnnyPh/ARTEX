@@ -113,6 +113,12 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		var p map[string]any
 		_ = json.Unmarshal(n.Payload, &p)
 		m := map[string]any{"id": n.ID, "summary": p["summary"], "state": n.State}
+		if reason, ok := p["pause_reason"]; ok && reason != nil {
+			m["pause_reason"] = reason
+		}
+		if question, ok := p["operator_question"]; ok && question != nil {
+			m["operator_question"] = question
+		}
 		if n.Inherited {
 			m["source_task_id"] = n.SourceTaskID
 			m["inherited"] = true
@@ -652,7 +658,7 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 	} else {
 		out["paused_intents"] = compactIntents(paused, parentsOf, yieldsOf)
 		out["paused_intents_total"] = pausedTotal
-		out["paused_work_instruction"] = "Human-paused work must not be duplicated or silently resumed. If remaining work depends on it, report_planning_wait using its ID. A pause is not completion."
+		out["paused_work_instruction"] = "A pause is not completion. An entry with pause_reason=operator_input is waiting for the operator's reply; it was NOT paused by the owner and must not be described as an owner pause, duplicated, or silently resumed. An entry without that reason is owner-paused work and must not be duplicated or silently resumed. If remaining work depends on either kind, report_planning_wait using its ID."
 	}
 	// done_intents_total: the total number of finished intents (done/blocked/exhausted),
 	// named in parallel with recent_done_intents — the latter is just its newest windowed

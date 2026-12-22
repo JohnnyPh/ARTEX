@@ -589,6 +589,24 @@ export const api = {
       message,
       request_id: requestId,
     }),
+  steerTaskAgent: (
+    taskId: string,
+    role: "mainagent" | "planner" | "worker",
+    message: string,
+    requestId: string,
+    intentId?: string,
+  ) =>
+    post<{
+      accepted: true;
+      role: string;
+      request_id: string;
+      intent_id?: number;
+      main_seg?: number;
+    }>(`/tasks/${encodeURIComponent(taskId)}/agents/${encodeURIComponent(role)}/steer`, {
+      message,
+      request_id: requestId,
+      intent_id: intentId ? Number(intentId) : undefined,
+    }),
   taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
   // Rerun an intent that did not succeed (blocked/exhausted/stopped): set back to open, and a worker re-claims and reruns it from scratch.
   rerunIntent: (taskId: string, intentId: string) =>

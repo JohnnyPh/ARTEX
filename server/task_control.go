@@ -284,6 +284,11 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		if ctrlErr != nil {
 			return out, ctrlErr
 		}
+		if action == "pause_handoff" {
+			if err := t.Store.SetIntentPauseContext(iid, "operator_input", reason); err != nil {
+				return out, fmt.Errorf("intent paused but its operator-handoff context could not be recorded: %w", err)
+			}
+		}
 		out.State = "paused"
 	case "resume":
 		if node.State != "paused" {

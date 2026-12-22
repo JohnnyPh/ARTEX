@@ -512,9 +512,31 @@ func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	_, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
+SET state=$1, blocked_reason=NULL, content_version=content_version+1,
+    payload=CASE WHEN $1 IN ('open','running') THEN payload - 'pause_reason' - 'operator_question' ELSE payload END,
+    completed_at = CASE WHEN $4 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
 	return err
+}
+
+// SetIntentPauseContext records why a paused intent is waiting. A structured
+// reason lets the planner distinguish an operator handoff from an owner pause
+// instead of guessing from the shared paused state.
+func (s *ExplorationStore) SetIntentPauseContext(id int64, reason, question string) error {
+	patch, err := json.Marshal(map[string]string{"pause_reason": reason, "operator_question": question})
+	if err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET payload=payload || $1::jsonb, content_version=content_version+1
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='paused'`, string(patch), id, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("paused intent does not exist")
+	}
+	return nil
 }
 
 // CompareAndSetIntentState transitions one local intent only when its current
@@ -523,7 +545,9 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, termin
 func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
+SET state=$1, blocked_reason=NULL, content_version=content_version+1,
+    payload=CASE WHEN $1 IN ('open','running') THEN payload - 'pause_reason' - 'operator_question' ELSE payload END,
+    completed_at = CASE WHEN $5 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
 	if err != nil {
 		return false, err
@@ -1416,7 +1440,8 @@ func (s *ExplorationStore) ClaimPausedIntentToken(id int64) (string, error) {
 		return "", err
 	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='running', blocked_reason=NULL, content_version=content_version+1, completed_at=NULL, unclaim_token=$3, last_heartbeat_at=now()
+SET state='running', blocked_reason=NULL, content_version=content_version+1, completed_at=NULL,
+    payload=payload - 'pause_reason' - 'operator_question', unclaim_token=$3, last_heartbeat_at=now()
 WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`, id, s.expID, token)
 	if err != nil {
 		return "", err

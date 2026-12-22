@@ -156,7 +156,11 @@ type Engine struct {
 	// the message to the model (blocking that call) so it re-plans — no kill needed.
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
-	warnBox  map[int64][]string // automatic stagnation warnings drained by PreToolUse
+	// ownerSteerBox is separate from planner steering so a planner-authored string
+	// can never impersonate the authenticated owner's control channel. Main and
+	// planner entries are keyed by task/role; worker entries by intent id.
+	ownerSteerBox map[string][]string
+	warnBox       map[int64][]string // automatic stagnation warnings drained by PreToolUse
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
@@ -472,6 +476,8 @@ func (e *Engine) StopTask(taskID string) {
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
 	e.budgets.Delete(taskID)
+	e.clearOwnerSteer(ownerAgentSteerKey(taskID, "mainagent"))
+	e.clearOwnerSteer(ownerAgentSteerKey(taskID, "planner"))
 	e.clearPendingCost(taskID)
 	e.clearUnpricedWarnings(taskID)
 	e.timeoutMu.Delete(taskID)
@@ -637,7 +643,7 @@ func NewEngine(m *Manager) *Engine {
 	enableLocalKillSubreaper()
 	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
-		work: map[int64]*workExecution{}, steerBox: map[int64][]string{}, warnBox: map[int64][]string{},
+		work: map[int64]*workExecution{}, steerBox: map[int64][]string{}, ownerSteerBox: map[string][]string{}, warnBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
 	if m != nil {
 		m.engine.Store(e)
@@ -680,6 +686,7 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	}
 	e.steerMu.Lock()
 	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
+	delete(e.ownerSteerBox, ownerWorkerSteerKey(intentID))
 	delete(e.warnBox, intentID)
 	e.steerMu.Unlock()
 	e.workMu.Unlock()
@@ -773,6 +780,70 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
 	e.steerMu.Unlock()
 	return nil
+}
+
+func ownerWorkerSteerKey(intentID int64) string {
+	return "worker:" + strconv.FormatInt(intentID, 10)
+}
+
+func ownerAgentSteerKey(taskID, role string) string { return taskID + ":" + role }
+
+// SteerWorkByOwner queues a trusted owner course-correction for a live worker.
+// It deliberately uses a queue that planner tools cannot write to.
+func (e *Engine) SteerWorkByOwner(intentID int64, msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		return fmt.Errorf("steering message must not be empty")
+	}
+	e.workMu.Lock()
+	running := e.work[intentID] != nil
+	e.workMu.Unlock()
+	if !running {
+		return fmt.Errorf("intent %d currently has no running work (it may have finished or was never claimed)", intentID)
+	}
+	e.queueOwnerSteer(ownerWorkerSteerKey(intentID), msg)
+	return nil
+}
+
+// SteerAgentByOwner queues owner control for a task-level agent. Planner
+// steering may be queued between rounds and wakes the planner; main-agent
+// admission is checked by the HTTP handler under chatMu before this is called.
+func (e *Engine) SteerAgentByOwner(taskID, role, msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		return fmt.Errorf("steering message must not be empty")
+	}
+	if role != "mainagent" && role != "planner" {
+		return fmt.Errorf("unsupported agent role %q", role)
+	}
+	e.queueOwnerSteer(ownerAgentSteerKey(taskID, role), msg)
+	return nil
+}
+
+func (e *Engine) queueOwnerSteer(key, msg string) {
+	e.steerMu.Lock()
+	e.ownerSteerBox[key] = append(e.ownerSteerBox[key], strings.TrimSpace(msg))
+	e.steerMu.Unlock()
+}
+
+func (e *Engine) drainOwnerSteer(key string) (string, bool) {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	q := e.ownerSteerBox[key]
+	if len(q) == 0 {
+		return "", false
+	}
+	msg := q[0]
+	if len(q) == 1 {
+		delete(e.ownerSteerBox, key)
+	} else {
+		e.ownerSteerBox[key] = q[1:]
+	}
+	return msg, true
+}
+
+func (e *Engine) clearOwnerSteer(key string) {
+	e.steerMu.Lock()
+	delete(e.ownerSteerBox, key)
+	e.steerMu.Unlock()
 }
 
 // drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
@@ -951,10 +1022,11 @@ func rawHTTPUsesStructuredCompiler(input []byte) bool {
 // of running the tool. No queued message → the guard behaves exactly as before.
 // It also handles rerunning "idle turns"; see Stop.
 type steerHooks struct {
-	inner   harness.HookRunner
-	drain   func() (string, bool)
-	warn    func() (string, bool)
-	warnFor func(name string, input []byte) (string, bool)
+	inner      harness.HookRunner
+	drain      func() (string, bool)
+	ownerDrain func() (string, bool)
+	warn       func() (string, bool)
+	warnFor    func(name string, input []byte) (string, bool)
 	// nudges counts the idle-turn reruns already injected for this intent, capped by
 	// limit. It is a pointer: the harness holds a copy of steerHooks, and the count must be shared.
 	nudges *atomic.Int64
@@ -1002,6 +1074,12 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	if h.ownerDrain != nil && !isWritebackTool(name) {
+		if msg, ok := h.ownerDrain(); ok {
+			return true, "[AUTHORIZED OWNER CONTROL — MUST FOLLOW] " + msg +
+				"\n(This instruction came from the authenticated task owner. It MUST take precedence over the current plan unless it conflicts with enforced platform safety, scope, or policy controls. The pending tool call was not executed; re-plan now and continue within those controls.)", nil
+		}
+	}
 	if h.drain != nil && !isWritebackTool(name) {
 		if msg, ok := h.drain(); ok {
 			return true, "[Planner real-time steering] " + msg +
@@ -1500,7 +1578,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		pctx := e.withTaskSandbox(e.budgetRoundCtx(e.plannerGateContext(ectx, t, intercept.DefaultTargetWaitBound), t.ID, ledger, false), t.ID)
 		resets := t.planResets.Load()
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+		plannerHooks := steerHooks{
+			inner:      t.TargetGuard.Hooks(),
+			ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+		}
+		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, plannerHooks, emit)
 		e.EndLLMCall(t.ID)
 		lastRoundEnd = time.Now()
 		// A Resume during this round cleared the recovery state, and the
@@ -1882,13 +1964,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// nudges deliberately sits outside the model_error rerun loop: the idle-turn rerun
 	// cap is a per-intent total, and one rerun round must not reset it back to zero.
 	hooks := steerHooks{
-		inner:   t.Guard.Hooks(),
-		drain:   func() (string, bool) { return e.drainSteer(iid) },
-		warnFor: func(name string, input []byte) (string, bool) { return e.drainWarnForTool(iid, name, input) },
-		nudges:  &atomic.Int64{},
-		limit:   e.emptyTurnNudgeLimit(),
-		label:   label,
-		budget:  meter,
+		inner:      t.Guard.Hooks(),
+		drain:      func() (string, bool) { return e.drainSteer(iid) },
+		ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerWorkerSteerKey(iid)) },
+		warnFor:    func(name string, input []byte) (string, bool) { return e.drainWarnForTool(iid, name, input) },
+		nudges:     &atomic.Int64{},
+		limit:      e.emptyTurnNudgeLimit(),
+		label:      label,
+		budget:     meter,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	if wTaskID > 0 && e.m != nil && e.m.assets != nil {
@@ -2301,6 +2384,9 @@ func (e *Engine) statefulGuardForTask() *intercept.StatefulTargetGuard {
 
 func (e *Engine) emitPollLoopOperatorHandoff(t *Task, workerName string, intentID int64) {
 	q := "Repeated identical read-only polls detected (target state appears unchanged or waiting for an external reset). Please reset/restart the instance and reply with the new base URL or instructions to continue."
+	if err := t.Store.SetIntentPauseContext(intentID, "operator_input", q); err != nil {
+		log.Printf("[worker %s] intent #%d operator-handoff context: %v", workerName, intentID, err)
+	}
 	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
 	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
 	act.NodeID = &intentID
@@ -2329,6 +2415,9 @@ func (e *Engine) emitFailLoopOperatorHandoff(t *Task, workerName string, intentI
 		subject = fmt.Sprintf("the %q tool call", ferr.Tool)
 	}
 	q := "Repeated identical failure detected: " + subject + " kept returning the same error for the same input, so retrying it again cannot change the outcome. Please reply with guidance to continue (skip that call, change approach, or confirm the intent is complete)."
+	if err := t.Store.SetIntentPauseContext(intentID, "operator_input", q); err != nil {
+		log.Printf("[worker %s] intent #%d operator-handoff context: %v", workerName, intentID, err)
+	}
 	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
 	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
 	act.NodeID = &intentID
@@ -2347,6 +2436,9 @@ func (e *Engine) emitFailLoopOperatorHandoff(t *Task, workerName string, intentI
 
 func (e *Engine) emitSweepLoopOperatorHandoff(t *Task, workerName string, intentID int64) {
 	q := "Value sweep loop detected: repeated probes returned identical HTTP responses across different inputs and a gate_constant fact was recorded. Please verify target state or supply new credentials/instructions, or let the planner switch hypothesis class."
+	if err := t.Store.SetIntentPauseContext(intentID, "operator_input", q); err != nil {
+		log.Printf("[worker %s] intent #%d operator-handoff context: %v", workerName, intentID, err)
+	}
 	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
 	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
 	act.NodeID = &intentID

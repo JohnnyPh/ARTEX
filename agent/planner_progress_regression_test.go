@@ -376,6 +376,19 @@ func TestPlannerProgressPausedWorkVisibleBeyondRecentWindow(t *testing.T) {
 	}
 }
 
+func TestCompactPausedIntentExposesOperatorHandoffReason(t *testing.T) {
+	n := &db.Node{
+		ID:      91,
+		Kind:    db.KindIntent,
+		State:   "paused",
+		Payload: json.RawMessage(`{"summary":"wait for OTP","pause_reason":"operator_input","operator_question":"enter OTP"}`),
+	}
+	got := compactIntents([]*db.Node{n}, nil, nil)
+	if len(got) != 1 || got[0]["pause_reason"] != "operator_input" || got[0]["operator_question"] != "enter OTP" {
+		t.Fatalf("operator handoff metadata hidden from planner: %+v", got)
+	}
+}
+
 // Proof-gate tests deliberately leave rejected goals with no work. The new
 // scheduling error is expected, while all their evidence assertions still apply.
 func isEmptyPlanningRound(err error) bool {

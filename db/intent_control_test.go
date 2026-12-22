@@ -1,12 +1,64 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestIntentPauseContextDistinguishesOperatorHandoffAndClearsOnResume(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("pause context", "classify operator handoff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	store := d.Exploration(expID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "wait for OTP"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(intentID, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentPauseContext(intentID, "operator_input", "enter the six-digit OTP"); err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.GetNode(intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["pause_reason"] != "operator_input" || payload["operator_question"] != "enter the six-digit OTP" {
+		t.Fatalf("pause context=%v", payload)
+	}
+	if changed, err := store.CompareAndSetIntentState(intentID, "paused", "open"); err != nil || !changed {
+		t.Fatalf("resume changed=%v err=%v", changed, err)
+	}
+	node, err = store.GetNode(intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload["pause_reason"]; ok {
+		t.Fatalf("resume kept pause_reason: %v", payload)
+	}
+	if _, ok := payload["operator_question"]; ok {
+		t.Fatalf("resume kept operator_question: %v", payload)
+	}
+}
 
 func TestCompareAndSetIntentStateAllowsSingleWinner(t *testing.T) {
 	d, err := Open(testDSN(t))

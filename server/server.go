@@ -148,6 +148,7 @@ type Server struct {
 	// concurrent messages don't corrupt the shared exp<id>-main transcript.
 	chatMu   sync.Mutex
 	chatBusy map[string]bool
+	chatSeg  map[string]int // segment currently executing for each task
 	// chatCancel holds the cancel func for each in-flight conversation run (keyed by
 	// convBusyKey), so a manual stop can abort JUST that session's agent run. Set/
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
@@ -246,7 +247,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{}, chatSeg: map[string]int{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -1128,6 +1129,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/tasks/{id}/llm/resolution", perm.Authenticated, s.taskLLMResolutionHandler)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/control", perm.Authenticated, s.controlIntent)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/messages", perm.Authenticated, s.sendWorkerMessage)
+	s.handle(mux, "POST /api/tasks/{id}/agents/{role}/steer", perm.Authenticated, s.steerTaskAgent)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/rerun", perm.Authenticated, s.rerunIntent)    // rerun one blocked/exhausted/stopped intent
 	s.handle(mux, "POST /api/tasks/{id}/intents/rerun-blocked", perm.Authenticated, s.rerunBlocked) // batch-rerun all blocked intents of this task
 	s.handle(mux, "POST /api/active", perm.Authenticated, s.setActive)
@@ -5412,6 +5414,14 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	if agentMessage == "" {
 		agentMessage = turn.Message
 	}
+	// Resolve the target segment before admission so the busy marker and owner
+	// steering endpoint agree on the exact live conversation.
+	mainSeg := 0
+	if turn.Seg != nil && *turn.Seg >= 0 {
+		mainSeg = *turn.Seg
+	} else {
+		mainSeg, _ = t.Store.CurrentMainSeg()
+	}
 	// Chat admission shares the per-task sandbox lifecycle lock with the idle
 	// sandbox reaper so a chat cannot start while its paused sandbox is being
 	// deleted (and a delete cannot race a just-admitted chat). Hold the lock
@@ -5438,6 +5448,10 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	ctx, cancel := context.WithCancelCause(s.ctx)
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: turn.Message})
 	s.chatBusy[t.ID] = true
+	if s.chatSeg == nil {
+		s.chatSeg = map[string]int{}
+	}
+	s.chatSeg[t.ID] = mainSeg
 	s.chatCancel[t.ID] = cancel
 	s.clearPausedSandboxSeen(t.ID)
 	s.chatMu.Unlock()
@@ -5447,12 +5461,6 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	// segment is interactive, like the top-level chat conversations). Stamp every
 	// mainagent row with it so this turn's transcript + activity land in that segment.
 	// Missing seg (older clients) falls back to the newest segment.
-	mainSeg := 0
-	if turn.Seg != nil && *turn.Seg >= 0 {
-		mainSeg = *turn.Seg
-	} else {
-		mainSeg, _ = t.Store.CurrentMainSeg()
-	}
 	segPtr := &mainSeg
 
 	// Persist + broadcast the human turn so the main-agent orchestration session survives page
@@ -5503,7 +5511,11 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			mainHooks := steerHooks{
+				inner:      t.TargetGuard.Hooks(),
+				ownerDrain: func() (string, bool) { return s.engine.drainOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
+			}
+			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, mainHooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
 			answer = out
 			if err != nil {
@@ -5538,7 +5550,9 @@ func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
 	cancel(agent.AbortChatTurnFinished)
 	s.chatMu.Lock()
+	s.engine.clearOwnerSteer(ownerAgentSteerKey(taskID, "mainagent"))
 	delete(s.chatBusy, taskID)
+	delete(s.chatSeg, taskID)
 	delete(s.chatCancel, taskID)
 	// End of chat counts as activity: restart the idle-paused grace timer while
 	// still holding chatMu so the reaper cannot observe chatBusy=false with the
