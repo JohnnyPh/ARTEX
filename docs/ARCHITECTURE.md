@@ -90,8 +90,9 @@ keep their receipts after the raw capture is gone.
 - **Per-task context:** pause/cancel/kill attach a named cause via
   `context.WithCancelCause` so the activity trace records who initiated a stop.
 - **Per-intent control:** the UI can pause/cancel one intent; `steerBox` queues a
-  planner course-correction that the worker's `PreToolUse` hook drains before the next
-  tool call, re-planning without killing the run.
+  planner course-correction that Norma injects through the request-local system
+  reminder at the next model-turn boundary. The current tool batch completes
+  unchanged, then the worker re-plans without killing the run.
 - **Delete barrier:** `Engine.BeginDelete` makes installing the barrier atomic with
   registering an in-flight operation; after it returns, no new task-owned writes are
   admitted and the task context is cancelled once existing writers drain.

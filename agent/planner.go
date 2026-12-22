@@ -959,6 +959,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
 	applySecondModel(ctx, &opts)
+	opts.SystemReminderFunc = dynamicSystemReminder(hooks)
 	p.webSearch.applyTo(&opts)
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
