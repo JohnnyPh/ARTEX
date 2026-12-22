@@ -142,7 +142,7 @@ func TestServerOrchestratorToolsAndCrossTaskGoals(t *testing.T) {
 		t.Fatal(err)
 	}
 	mainTools := mainProv.set()
-	for _, want := range []string{"graph_overview", "add_hint", "add_intent", "set_goals", "set_constraints"} {
+	for _, want := range []string{"graph_overview", "add_hint", "add_intent", "steer_work", "kill_work", "set_goals", "set_constraints"} {
 		if !mainTools[want] {
 			t.Errorf("mainagent missing %q", want)
 		}
