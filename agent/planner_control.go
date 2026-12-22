@@ -36,6 +36,7 @@ const plannerCompactSystemSuffix = "\n\n## Compact Control-State View\nThis roun
 var plannerControlOverviewKeys = []string{
 	"task", "goals", "hints", "task_credentials", "task_credentials_note",
 	"frontier_ready", "goals_total", "open_goals_total", "goals_order", "goals_count_error",
+	"worker_slots", "worker_slots_error",
 	"planning_continuations_error",
 	"open_intents", "running_intents",
 	"paused_intents", "paused_intents_total", "paused_intents_error", "paused_work_instruction",

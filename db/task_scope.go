@@ -232,9 +232,9 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 }
 
 // AddOperatorScope records an operator-approved task_scope row from an
-// authenticated operator API/UI path. This is the ONLY scope-addition helper
-// that sets approved_by_operator=true (in addition to TaskCreateOptions.CompanyIDs
-// at task creation). AddAgentScope and AddAutoScope always leave it false.
+// authenticated operator API/UI path. Agent/auto writes remain coverage-only
+// unless Turbo covers them or the operator explicitly enabled the runtime
+// auto-approval policy; both automatic paths still apply hard-deny/block rules.
 // The task_scope row and a company grant's egress snapshot commit together.
 func (s *AssetStore) AddOperatorScope(taskID int64, kind, value, reason string) (TaskScope, error) {
 	if s.tx != nil {
@@ -272,11 +272,11 @@ func lockTaskRowForScopeWrite(tx *sql.Tx, taskID int64) error {
 }
 
 // AddAgentScope parses a (kind,value) pair and records it as task scope. On
-// non-Turbo tasks approved_by_operator is ALWAYS false (coverage-only); on a
-// Turbo task rows that pass hard-deny and asset block checks are promoted to
-// approved_by_operator=true with source='turbo' so workers are not blocked by
-// egress 403s. Call AddOperatorScope from operator API/UI handlers when
-// granting operator-approved scope. The Turbo check and the write share one
+// non-Turbo tasks approved_by_operator is normally false (coverage-only); on a
+// Turbo task, or when the operator enabled runtime scope auto-approval, rows
+// that pass hard-deny and asset block checks may be promoted so workers are not
+// blocked by egress 403s. Call AddOperatorScope from operator API/UI handlers
+// for explicit grants. The automatic check and the write share one
 // transaction, so an operator deleting the covering grant meanwhile is either
 // seen by the check or waits for the write to commit.
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {

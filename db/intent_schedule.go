@@ -64,6 +64,18 @@ func (s *ExplorationStore) CountReadyIntents() (int, error) {
 	return n, err
 }
 
+// IntentSlotUsage returns one snapshot of work that already occupies or is
+// committed to a worker slot. Keeping the two counts in one statement avoids a
+// claim transition being counted as neither ready nor running.
+func (s *ExplorationStore) IntentSlotUsage() (running, ready int, err error) {
+	err = s.db.QueryRow(`SELECT
+ COUNT(*) FILTER (WHERE state='running'),
+ COUNT(*) FILTER (WHERE state='open' AND `+intentReadySQL+`)
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent'`, s.expID).Scan(&running, &ready)
+	return running, ready, err
+}
+
 // HasRunnableOrRunningIntent reports whether workers can make progress now.
 // HasActiveIntent also includes delayed and paused work and is used when deciding completion.
 func (s *ExplorationStore) HasRunnableOrRunningIntent() (bool, error) {

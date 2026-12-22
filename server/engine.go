@@ -108,7 +108,11 @@ type Engine struct {
 	bc *Broadcaster // live activity pub/sub (SSE)
 
 	started sync.Map // taskID -> bool, so Run is idempotent per task
-	lastAct sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
+	// workerCapacity is the pool size captured when each task starts. The global
+	// setting applies only to tasks started afterwards, so planner guidance must
+	// not read the mutable setting and report a capacity the live loops do not have.
+	workerCapacity sync.Map // taskID -> int
+	lastAct        sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	// activityHook is called when task-owned engine work starts; the server uses
 	// it to reset the idle-paused sandbox grace timer.
 	activityHookMu sync.RWMutex
@@ -465,6 +469,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.runtimeMu.Unlock()
 
 	e.started.Delete(taskID)
+	e.workerCapacity.Delete(taskID)
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
 	e.paused.Delete(taskID)
@@ -569,6 +574,17 @@ func (e *Engine) IsPaused(taskID string) bool {
 func (e *Engine) Started(taskID string) bool {
 	_, ok := e.started.Load(taskID)
 	return ok
+}
+
+// WorkerCapacity returns the actual worker-loop count of a running task.
+func (e *Engine) WorkerCapacity(taskID int64) int {
+	if e == nil || taskID <= 0 {
+		return 0
+	}
+	if v, ok := e.workerCapacity.Load(strconv.FormatInt(taskID, 10)); ok {
+		return v.(int)
+	}
+	return 0
 }
 
 // LastActivity returns the unix time of the last planner/worker activity for a
@@ -1409,10 +1425,12 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
+	e.workerCapacity.Store(t.ID, workers)
 	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
 	e.deleteMu.RUnlock()
 	if rt == nil {
 		e.started.Delete(t.ID)
+		e.workerCapacity.Delete(t.ID)
 		return
 	}
 	// Loud, not silent (#830): a chat-spawned task can carry scope rows that

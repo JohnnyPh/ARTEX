@@ -524,6 +524,17 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_AUTO_APPROVE_SCOPE")); raw != "" {
+		enabled, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			pg.Close()
+			return nil, fmt.Errorf("ARTEX_AUTO_APPROVE_SCOPE must be a boolean: %w", parseErr)
+		}
+		pg.SetAutoApproveScope(enabled)
+		if enabled {
+			log.Printf("[scope] runtime auto-approval enabled; hard-deny and enabled block rules still apply")
+		}
+	}
 	// Reject deferred activation: a configured ID that does not exist at startup
 	// must not start tagging requests if a task is assigned that ID later.
 	for taskID := range cfg.TaskUserAgents {

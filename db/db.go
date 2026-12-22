@@ -139,7 +139,24 @@ var (
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	autoApproveScope atomic.Bool
+}
+
+// SetAutoApproveScope enables the operator-configured runtime policy that
+// promotes newly discovered task scope after the normal hard-deny and block
+// rule checks. It is set once during server startup.
+func (d *DB) SetAutoApproveScope(enabled bool) {
+	if d != nil {
+		d.autoApproveScope.Store(enabled)
+	}
+}
+
+// AutoApproveScope reports the effective runtime scope policy.
+func (d *DB) AutoApproveScope() bool {
+	return d != nil && d.autoApproveScope.Load()
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -214,7 +231,7 @@ func openWithMigrations(dsn string, migrations fs.FS) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	if dsn == suffixedTestDSN && testSchemaReady.Load() {
 		return d, nil
 	}

@@ -194,6 +194,9 @@ type ToolSet struct {
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
 	steerWork func(intentID int64, msg string) error
+	// workerCapacity returns the worker-loop count captured when this task
+	// started. Planner ToolSets use it to expose and enforce live dispatch slots.
+	workerCapacity func() int
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
 	enrich EnrichTrigger
@@ -289,6 +292,34 @@ func (t *ToolSet) SetFactTraffic(FactTrafficLookup) {}
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+
+// SetWorkerCapacity wires the live task pool size for planner dispatch control.
+func (t *ToolSet) SetWorkerCapacity(fn func() int) { t.workerCapacity = fn }
+
+type workerSlotUsage struct {
+	Capacity  int `json:"capacity"`
+	Running   int `json:"running"`
+	Ready     int `json:"ready"`
+	Available int `json:"available"`
+}
+
+func (t *ToolSet) workerSlots() (workerSlotUsage, error) {
+	var out workerSlotUsage
+	if t == nil || t.ts == nil || t.workerCapacity == nil {
+		return out, nil
+	}
+	out.Capacity = t.workerCapacity()
+	if out.Capacity <= 0 {
+		return out, nil
+	}
+	var err error
+	out.Running, out.Ready, err = t.ts.IntentSlotUsage()
+	if err != nil {
+		return workerSlotUsage{}, err
+	}
+	out.Available = max(0, out.Capacity-out.Running-out.Ready)
+	return out, nil
+}
 
 // SetStatefulGuard wires the per-engine stateful target guard so graph_overview
 // and lease_status can inspect live per-host mutation leases for this task.
@@ -593,6 +624,11 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 		out["frontier_ready"] = ready
 	}
 	if planning {
+		if slots, err := t.workerSlots(); err != nil {
+			out["worker_slots_error"] = "Live worker slot usage could not be read; keep existing work and retry the overview before dispatching."
+		} else if slots.Capacity > 0 {
+			out["worker_slots"] = slots
+		}
 		t.planningFocusOverview(ctx, out)
 	}
 	// lineage from the exploration edges: an intent's parents (what it
@@ -1599,6 +1635,21 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			items := a.Intents
 			if !batch {
 				items = []intentItem{a.intentItem}
+			}
+			if t.workerCapacity != nil && len(items) > 4 {
+				return actool.Errorf(fmt.Sprintf("one add_intent batch accepts at most 4 directions; requested=%d. No intents were created.", len(items))), nil
+			}
+			readyRequested := 0
+			for _, item := range items {
+				due, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(item.NotBefore))
+				if item.NotBefore == "" || err != nil || !due.After(time.Now()) {
+					readyRequested++
+				}
+			}
+			if slots, err := t.workerSlots(); err != nil {
+				return actool.Errorf("live worker slot usage is unavailable; no intents were created: " + err.Error()), nil
+			} else if slots.Capacity > 0 && readyRequested > slots.Available {
+				return actool.Errorf(fmt.Sprintf("worker slot budget changed: capacity=%d running=%d ready=%d available=%d; ready_requested=%d. No intents were created; reuse or steer active work, then submit only materially distinct directions that fit the available slots.", slots.Capacity, slots.Running, slots.Ready, slots.Available, readyRequested)), nil
 			}
 
 			ids := make([]int64, len(items))

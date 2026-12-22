@@ -227,7 +227,7 @@ func taskScopeAllowedForTurbo(blockRules []AssetInterceptRule, kind, domain, net
 		}
 	}
 	switch kind {
-	case "root_domain", "subdomain", "domain":
+	case "root_domain", "subdomain", "domain", "exact_host":
 		d := strings.TrimSpace(domain)
 		if d == "" {
 			d = strings.TrimSpace(value)
@@ -289,6 +289,29 @@ func taskScopeAllowedForTurbo(blockRules []AssetInterceptRule, kind, domain, net
 	default:
 		return false
 	}
+}
+
+// autoApproveScopeAllowed applies the operator's process-wide scope policy.
+// Unlike Turbo it does not require a pre-existing operator scope grant, but it
+// keeps every runner hard-deny and enabled global/task block rule fail-closed.
+func autoApproveScopeAllowed(q scopeQuerier, taskID int64, ts TaskScope, resolvedIPs []string) (bool, error) {
+	if q == nil || taskID <= 0 {
+		return false, nil
+	}
+	switch ts.Kind {
+	case "root_domain", "subdomain", "domain", "exact_host":
+	default:
+		return false, nil
+	}
+	var exists bool
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&exists); err != nil || !exists {
+		return false, err
+	}
+	blockRules, err := loadTaskBlockRules(q, taskID)
+	if err != nil {
+		return false, err
+	}
+	return taskScopeAllowedForTurbo(blockRules, ts.Kind, ts.Domain, ts.Net, ts.Value, resolvedIPs), nil
 }
 
 // operatorScopeGrants returns the entries the operator approved for a task: its
@@ -569,6 +592,9 @@ func turboCoversLocked(tx *sql.Tx, taskID int64, ts TaskScope, resolvedIPs []str
 // transaction cannot continue. A store without a transaction keeps the
 // unlocked check.
 func (s *AssetStore) shouldTurboPromote(taskID int64, ts TaskScope) (bool, error) {
+	if s != nil && s.db != nil && s.db.AutoApproveScope() {
+		return autoApproveScopeAllowed(s.scopeQuerier(), taskID, ts, nil)
+	}
 	if s.tx != nil {
 		return turboCovers(s.tx, taskID, ts, nil)
 	}
@@ -634,7 +660,7 @@ func promoteSingleHostIP(ex egressExecer, taskID int64, netStr, src string) (boo
 // promoteTargetForTurboTx records an approved Turbo target in task_scope so
 // sandbox egress allows it on the next refresh, while refusing hard-deny ranges,
 // asset block rules and any target outside the scope the operator approved.
-func promoteTargetForTurboTx(tx *sql.Tx, taskID int64, t *InterceptTarget) error {
+func promoteTargetForTurboTx(tx *sql.Tx, taskID int64, t *InterceptTarget, autoApproveScope bool) error {
 	if taskID <= 0 || t == nil {
 		return nil
 	}
@@ -665,19 +691,31 @@ func promoteTargetForTurboTx(tx *sql.Tx, taskID int64, t *InterceptTarget) error
 			ApprovedByOperator: true,
 		}
 	} else if d := DomainKey(stripHostPort(rawHost)); d != "" {
+		kind := "subdomain"
+		reason := "Turbo approved target"
+		if autoApproveScope {
+			kind = "exact_host"
+			reason = "runtime scope policy approved target"
+		}
 		ts = TaskScope{
 			TaskID:             taskID,
-			Kind:               "subdomain",
+			Kind:               kind,
 			Domain:             d,
 			Source:             DecidedByTurbo,
-			Reason:             "Turbo approved target",
+			Reason:             reason,
 			ApprovedByOperator: true,
 		}
 	}
 	if ts.Kind == "" {
 		return nil
 	}
-	covered, err := turboCovers(tx, taskID, ts, t.ResolvedIPs)
+	var covered bool
+	var err error
+	if autoApproveScope {
+		covered, err = autoApproveScopeAllowed(tx, taskID, ts, t.ResolvedIPs)
+	} else {
+		covered, err = turboCovers(tx, taskID, ts, t.ResolvedIPs)
+	}
 	if err != nil || !covered {
 		return err
 	}

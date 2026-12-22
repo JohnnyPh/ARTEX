@@ -399,14 +399,22 @@ ignores the capture state.
 | `POST /api/tasks` (`TaskCreateOptions.CompanyIDs`, operator API) | `true` | Operator-selected companies at task creation |
 | `POST /api/tasks/{id}/scope` (`AddOperatorScope`) | `true` | Operator API/UI; promotes existing unapproved coverage row if present |
 | `POST /api/tasks/{id}/retarget` (`db.RetargetTask`) | `true` | Operator retarget to a newly provisioned target host |
-| `add_task_scope` (`AddAgentScope`) | `false` | Agent coverage-only (even if `source="manual"` is passed) |
-| `insert_assets` (`AddAutoScope`) | `false` | Auto-discovered coverage-only |
+| `add_task_scope` (`AddAgentScope`) | `false` by default | Agent coverage-only (even if `source="manual"` is passed); may be promoted by Turbo within existing operator scope, or by the explicit `ARTEX_AUTO_APPROVE_SCOPE` policy after deny checks |
+| `insert_assets` (`AddAutoScope`) | `false` by default | Auto-discovered coverage-only; same optional automatic promotion rules as above |
 | `spawn_task` (`CompanyScopeByAgent: true`) | `false`; `true` only for a company whose whole inventory the operator approved **and** the calling task is itself operator-approved for | Standing consent inherits only through the caller's trust boundary (#841); a spawn with no task caller (chat session, direct API) stays coverage-only pending operator confirmation (#830) |
 | Archive restore (`restoreTaskScopes`) | preserved (`false` if absent) | Post-0023 archives preserve `approved_by_operator`; legacy pre-0023 archives default to `false` (fail-closed — operators must re-approve scope rows before sandbox egress is granted) |
 
 ### Target-Gate Approval vs. Worker Egress (MVP Behavior)
 
 In `ARTEX_SANDBOX=required` mode, **target-gate approval only clears the tool-call approval gate; worker egress (as well as sandbox `WebFetch` and shared-browser navigation) still requires an operator-approved Task Scope entry (`POST /api/tasks/{id}/scope`) or a task allow rule.**
+
+An operator may opt into unattended runtime scope approval with
+`ARTEX_AUTO_APPROVE_SCOPE=true`. With that policy enabled, newly discovered
+agent/asset domain scope is promoted immediately, and a Turbo-approved target
+is granted as an exact host. IP/CIDR, company, app, keyword, and ICP scope keep
+their normal approval flow. The policy does not override runner hard-deny ranges,
+enabled global asset block rules, or enabled task block rules. The default is
+`false`, preserving the approval separation described below.
 
 This behavior is surfaced explicitly rather than failing silently:
 - Approving a pending target-gate request via `POST /api/intercept/pending/{id}/decide` or `POST /api/intercept/pending/batch-decide` includes `sandbox_egress_note` in the JSON response when `ARTEX_SANDBOX=required`.

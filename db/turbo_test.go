@@ -597,6 +597,59 @@ func TestTurboScopeAutoPromotionAndHardDenies(t *testing.T) {
 	}
 }
 
+func TestRuntimeAutoApproveScopePromotesNewDomainsButKeepsDenies(t *testing.T) {
+	d, err := Open(scratchDSN(t, "runtime_auto_scope"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	d.SetAutoApproveScope(true)
+
+	on := true
+	task, err := d.CreateTaskWithOptions("runtime scope policy", "goal", TaskCreateOptions{TargetGate: &on, Turbo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateAssetInterceptRule("exact_domain", "blocked.runtime.example", "fixture", true); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed, err := d.Assets().AddAgentScope(task.ID, "exact_host", "raw.githubusercontent.com", "network access", "agent")
+	if err != nil || !allowed.ApprovedByOperator || allowed.Kind != "exact_host" {
+		t.Fatalf("allowed scope=%+v err=%v", allowed, err)
+	}
+	for _, tc := range []struct{ kind, value string }{
+		{"exact_host", "blocked.runtime.example"},
+		{"ip", "203.0.113.7"},
+		{"ip", "127.0.0.1"},
+		{"ip", "169.254.169.254"},
+	} {
+		row, err := d.Assets().AddAgentScope(task.ID, tc.kind, tc.value, "must remain pending", "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.ApprovedByOperator {
+			t.Fatalf("auto-approved denied scope %+v", row)
+		}
+	}
+
+	id, created, err := d.FindOrCreateTargetRequest(TargetRequest{
+		Scope: TargetScopeRef{TaskID: task.ID}, Host: "api.github.com", Port: 443, AgentName: "worker", ToolName: "WebFetch", Reason: "target",
+		Audit: &InterceptAudit{Correlation: "unavailable", InitialAction: "ask", ExecutionStatus: "not_started",
+			Targets: []InterceptTarget{{Host: "api.github.com", Port: 443, ResolvedIPs: []string{"140.82.112.6"}, Resolver: "system", ResolvedAt: time.Now().UTC(), Outcome: "requested"}}},
+	})
+	if err != nil || !created {
+		t.Fatalf("target request id=%d created=%v err=%v", id, created, err)
+	}
+	if _, ok, err := d.ResolveTargetRequestTurbo(id, nil); err != nil || !ok {
+		t.Fatalf("resolve target ok=%v err=%v", ok, err)
+	}
+	var exactApproved bool
+	if err := d.QueryRow(`SELECT approved_by_operator FROM task_scope WHERE task_id=$1 AND kind='exact_host' AND domain='api.github.com'`, task.ID).Scan(&exactApproved); err != nil || !exactApproved {
+		t.Fatalf("exact target approval=%v err=%v", exactApproved, err)
+	}
+}
+
 func TestTurboAutoScopePreservesSourceAndExcludesOutOfRootCoverage(t *testing.T) {
 	d, err := Open(scratchDSN(t, "turbo_auto_cov"))
 	if err != nil {
@@ -1700,7 +1753,7 @@ func TestTurboHardDeniesApplyInsideOperatorScope(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := promoteTargetForTurboTx(tx, target.ID, &InterceptTarget{Host: host}); err != nil {
+		if err := promoteTargetForTurboTx(tx, target.ID, &InterceptTarget{Host: host}, false); err != nil {
 			tx.Rollback() //nolint:errcheck
 			t.Fatal(err)
 		}

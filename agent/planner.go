@@ -39,6 +39,7 @@ type Planner struct {
 	maxTurns          int                                    // max agent turns per run (0 = unlimited)
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	workerCapacity    func(taskID int64) int                 // live task pool size captured when its worker loops started
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
@@ -168,6 +169,11 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetWorkerCapacity wires the actual per-task worker-loop count. It is sampled
+// on every planning round because different tasks may have started under
+// different Work concurrency settings.
+func (p *Planner) SetWorkerCapacity(fn func(taskID int64) int) { p.workerCapacity = fn }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up). Todo text
@@ -622,7 +628,7 @@ const plannerDefaultTmpl = `You are the "planner" of a network-security platform
 Task goal: {{.Goal}}
 
 **How many intents should this round produce (think this through first)**:
-- **Round acceptance**: when the goal is unmet and no ready/running work exists, dispatch useful authorized work or call report_planning_wait with real prerequisite IDs. Never duplicate paused/scheduled work or mark an unmet goal complete.
+- **Round acceptance**: when the goal is unmet and no ready/running work exists, dispatch useful authorized work or call report_planning_wait with real prerequisite IDs. Treat paused/scheduled work as already represented and keep an unmet goal open.
 - **Never encode waiting as worker sleep**: if work must wait for a future time or service window, create it with add_intent(not_before=<RFC3339 timestamp with timezone>), reusing an existing matching future intent instead of duplicating it. Call report_planning_wait citing that scheduled intent only when no ready or running work remains; if other authorized work is ready, dispatch it instead. A worker intent that sleeps/polls until the time arrives burns its run budget and ends as exhausted.
 - Beyond this acceptance check, **producing 0 intents is a normal outcome, but it needs a legitimate reason** (not "fewer is safer" as a default): ①**Already covered** — every direction you can think of is already handled by intents still open/running (re-emitting an existing intent in different wording is a serious error); ②**Waiting on a dependency** — the next step depends on the output of currently running work that isn't out yet (dispatching now would leave the downstream spinning without its prerequisite; wait for the next wake after the graph updates).
 - Conversely: when there IS a genuinely [uncovered, and not dependent on running work] new direction, or the goal is unmet and untested surfaces remain in scope, dispatch it — don't make 0 intents the lazy default.
@@ -683,7 +689,7 @@ Task goal: {{.Goal}}
    - **asset_ids**: the target asset ids this direction tests/attacks (pass whenever possible; 0/1/many, from list_assets) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global recon with no concrete target assets.
    - **parent_ids**: which upstream nodes this direction is synthesized from (optional, 0/1/many) — when multiple facts combine into one intent pass them all; when derived from an upstream intent/finding pass its id; leave empty for a top-level brand-new direction.
 
-No duplicates, no padding; but when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`
+Every new intent should represent a materially distinct direction; when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	return plannerSystemWithMode(goal, dataDir, workDir, false)
@@ -691,8 +697,15 @@ func plannerSystem(goal, dataDir, workDir string) string {
 
 func plannerSystemWithMode(goal, dataDir, workDir string, compact bool) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + plannerCompactSystemNote(compact) + untrustedDataRules + plannerPlatformVoiceRule + plannerUnlockedChainsRule + plannerHistoryReadsRule + artifactSpec(workDir) + noiseProfileBlock()
+	return body + plannerCompactSystemNote(compact) + plannerWorkerSlotsRule + untrustedDataRules + plannerPlatformVoiceRule + plannerUnlockedChainsRule + plannerHistoryReadsRule + artifactSpec(workDir) + noiseProfileBlock()
 }
+
+// plannerWorkerSlotsRule is code-owned so customized planner prompts receive
+// the same live scheduling contract without replacing the user's prompt.
+const plannerWorkerSlotsRule = `
+
+## Live Worker Slot Guidance
+Treat worker_slots.available from this round's situation as the dispatch budget. Running and ready intents already consume capacity. Prefer steering an active worker or waiting for its result when a proposed direction overlaps existing work; create only materially distinct intents. Keep one add_intent batch within the available slots (and at most four). The tool rechecks the live counts before writing.`
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
 // steps (so users can see how it reads the situation and judges goals — the
@@ -777,6 +790,9 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
+	if p.workerCapacity != nil {
+		tsx.SetWorkerCapacity(func() int { return p.workerCapacity(taskID) })
+	}
 	tsx.SetStatefulGuard(intercept.StatefulGuardFromContext(ctx))
 	tsx.SetCoverageEnabled(coverageOn(as, taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
