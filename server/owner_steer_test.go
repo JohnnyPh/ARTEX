@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/norma/llm"
 )
 
 func TestOwnerSteerUsesTrustedQueueAndNormativeControlMessage(t *testing.T) {
@@ -12,17 +14,24 @@ func TestOwnerSteerUsesTrustedQueueAndNormativeControlMessage(t *testing.T) {
 	if err := e.SteerWorkByOwner(42, "focus only on the authenticated route"); err != nil {
 		t.Fatal(err)
 	}
-	h := steerHooks{ownerDrain: func() (string, bool) {
-		return e.drainOwnerSteer(ownerWorkerSteerKey(42))
-	}}
-	blocked, msg, _ := h.PreToolUse(context.Background(), "Bash", nil)
-	if !blocked {
-		t.Fatal("owner steering did not block the pending tool call")
+	key := ownerWorkerSteerKey(42)
+	h := steerHooks{
+		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(key) },
+		ownerPending: func() bool { return e.hasOwnerSteer(key) },
+		reminders:    &steerReminderState{},
 	}
-	for _, want := range []string{"AUTHORIZED OWNER CONTROL", "MUST FOLLOW", "MUST take precedence", "focus only"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("owner control message missing %q: %s", want, msg)
+	blocked, msg, _ := h.PreToolUse(context.Background(), "Bash", nil)
+	if blocked || msg != "" {
+		t.Fatalf("owner steering damaged the pending tool call: blocked=%v msg=%q", blocked, msg)
+	}
+	reminder := h.SystemReminder()
+	for _, want := range []string{"AUTHENTICATED OWNER CONTROL", "MUST FOLLOW", "MUST take precedence", "focus only"} {
+		if !strings.Contains(reminder, want) {
+			t.Errorf("owner control reminder missing %q: %s", want, reminder)
 		}
+	}
+	if again := h.SystemReminder(); again != reminder {
+		t.Fatalf("delivered owner reminder did not remain active: %q", again)
 	}
 	e.detachWork(42)
 }
@@ -36,10 +45,40 @@ func TestPlannerSteerCannotImpersonateOwnerControl(t *testing.T) {
 	h := steerHooks{
 		drain:      func() (string, bool) { return e.drainSteer(42) },
 		ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerWorkerSteerKey(42)) },
+		reminders:  &steerReminderState{},
 	}
 	blocked, msg, _ := h.PreToolUse(context.Background(), "Bash", nil)
-	if !blocked || !strings.HasPrefix(msg, "[Planner real-time steering]") {
-		t.Fatalf("planner steering crossed the trusted channel: blocked=%v msg=%q", blocked, msg)
+	if blocked || msg != "" {
+		t.Fatalf("planner steering damaged the pending tool call: blocked=%v msg=%q", blocked, msg)
+	}
+	reminder := h.SystemReminder()
+	if !strings.HasPrefix(reminder, "[PLANNER COURSE CORRECTION]") || strings.Contains(reminder, "[AUTHENTICATED OWNER CONTROL") {
+		t.Fatalf("planner steering crossed the trusted channel: %q", reminder)
+	}
+	e.detachWork(42)
+}
+
+func TestOwnerSteerArrivingDuringFinalTextForcesReminderTurn(t *testing.T) {
+	e := NewEngine(nil)
+	e.registerWorkForTask("7", 42, func(error) {})
+	key := ownerWorkerSteerKey(42)
+	if err := e.SteerWorkByOwner(42, "use the restored SSH route"); err != nil {
+		t.Fatal(err)
+	}
+	h := steerHooks{
+		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(key) },
+		ownerPending: func() bool { return e.hasOwnerSteer(key) },
+		reminders:    &steerReminderState{},
+	}
+	prevent, blocking, _ := h.Stop(context.Background(), []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("done")}}})
+	if prevent || len(blocking) != 1 || blocking[0] != controlTurnHandoff {
+		t.Fatalf("Stop = prevent=%v blocking=%q", prevent, blocking)
+	}
+	if !e.hasOwnerSteer(key) {
+		t.Fatal("Stop consumed the owner instruction before the next model boundary")
+	}
+	if reminder := h.SystemReminder(); !strings.Contains(reminder, "use the restored SSH route") {
+		t.Fatalf("next-turn reminder=%q", reminder)
 	}
 	e.detachWork(42)
 }

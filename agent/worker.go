@@ -897,6 +897,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
+	opts.SystemReminderFunc = dynamicSystemReminder(hooks)
 	w.webSearch.applyTo(&opts)
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks

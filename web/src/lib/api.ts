@@ -598,6 +598,7 @@ export const api = {
   ) =>
     post<{
       accepted: true;
+      delivery: "next_model_turn";
       role: string;
       request_id: string;
       intent_id?: number;

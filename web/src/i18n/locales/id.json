@@ -1390,6 +1390,7 @@
   "Message sent to the agent when a tool is called (the system attaches task info, tool input and output)": "Pesan yang dikirim ke agen saat tool dipanggil (sistem melampirkan info task, input dan output tool)",
   "Message sent to the agent when the schedule fires, e.g. inspect all tasks": "Pesan yang dikirim ke agen saat jadwal berjalan, mis. periksa semua task",
   "Message sent to Worker #{id}; execution resumed immediately": "Pesan terkirim ke Worker #{id}; eksekusi dilanjutkan segera",
+  "Instruction queued for the next model turn": "Instruksi diantrekan untuk giliran model berikutnya",
   "Message the main agent": "Kirim pesan ke main agent",
   "Message the main agent; @ to reference findings, assets, and more…": "Kirim pesan ke main agent; @ untuk merujuk temuan, aset, dan lainnya…",
   "Message Worker #{id}": "Kirim pesan ke Worker #{id}",

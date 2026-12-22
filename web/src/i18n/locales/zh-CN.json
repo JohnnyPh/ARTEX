@@ -1390,6 +1390,7 @@
   "Message sent to the agent when a tool is called (the system attaches task info, tool input and output)": "工具被调用时发给 agent 的话（系统会附带任务信息、工具入参与返回内容）",
   "Message sent to the agent when the schedule fires, e.g. inspect all tasks": "定时触发时发给 agent 的话，如：巡检所有任务",
   "Message sent to Worker #{id}; execution resumed immediately": "已向执行器 #{id} 发送消息并立即恢复执行",
+  "Instruction queued for the next model turn": "指令已排队，将在下一个模型回合送达",
   "Message the main agent": "给主 Agent 发消息",
   "Message the main agent; @ to reference findings, assets, and more…": "给主 Agent 发消息，@ 引用漏洞、资产等…",
   "Message Worker #{id}": "向执行器 #{id} 发送消息",

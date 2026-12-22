@@ -1390,6 +1390,7 @@
   "Message sent to the agent when a tool is called (the system attaches task info, tool input and output)": "Tin nhắn gửi cho agent khi một công cụ được gọi (hệ thống đính kèm thông tin tác vụ, đầu vào và đầu ra của công cụ)",
   "Message sent to the agent when the schedule fires, e.g. inspect all tasks": "Tin nhắn gửi cho agent khi lịch kích hoạt, ví dụ kiểm tra mọi tác vụ",
   "Message sent to Worker #{id}; execution resumed immediately": "Đã gửi tin nhắn tới Worker #{id}; việc thực thi tiếp tục ngay",
+  "Instruction queued for the next model turn": "Đã xếp chỉ dẫn vào lượt model tiếp theo",
   "Message the main agent": "Nhắn cho main agent",
   "Message the main agent; @ to reference findings, assets, and more…": "Nhắn cho main agent; dùng @ để tham chiếu phát hiện, tài sản và hơn nữa…",
   "Message Worker #{id}": "Nhắn cho Worker #{id}",

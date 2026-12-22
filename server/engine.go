@@ -152,8 +152,8 @@ type Engine struct {
 	work   map[int64]*workExecution
 
 	// steerBox queues planner course-corrections for a running work (keyed by intent
-	// id). The worker's PreToolUse hook drains it before its next tool call and hands
-	// the message to the model (blocking that call) so it re-plans — no kill needed.
+	// id). Norma drains it into the request-local system reminder at the next model
+	// turn boundary, after the current tool batch completes — no kill needed.
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 	// ownerSteerBox is separate from planner steering so a planner-authored string
@@ -764,8 +764,9 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 }
 
 // SteerWork queues a mid-run course-correction for the work running intentID (the
-// planner's steer_work tool). The worker delivers it before its next tool call and
-// re-plans — no kill. Errors if no work is currently running that intent.
+// planner's steer_work tool). The worker receives it in the next model turn's
+// system reminder after the current tool batch completes, then re-plans — no kill.
+// Errors if no work is currently running that intent.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
 	if strings.TrimSpace(msg) == "" {
 		return fmt.Errorf("steering message must not be empty")
@@ -840,6 +841,12 @@ func (e *Engine) drainOwnerSteer(key string) (string, bool) {
 	return msg, true
 }
 
+func (e *Engine) hasOwnerSteer(key string) bool {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	return len(e.ownerSteerBox[key]) > 0
+}
+
 func (e *Engine) clearOwnerSteer(key string) {
 	e.steerMu.Lock()
 	delete(e.ownerSteerBox, key)
@@ -853,8 +860,14 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	return popQueued(e.steerBox, intentID)
 }
 
-// WarnWork queues an automatic stagnation warning for a running work. The
-// worker's PreToolUse hook drains it and blocks the next tool call.
+func (e *Engine) hasSteer(intentID int64) bool {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	return len(e.steerBox[intentID]) > 0
+}
+
+// WarnWork queues an automatic stagnation warning for a running work. Unlike
+// steering, safety/stagnation warnings are still enforced by PreToolUse.
 func (e *Engine) WarnWork(intentID int64, msg string) error {
 	if strings.TrimSpace(msg) == "" {
 		return fmt.Errorf("stagnation warning must not be empty")
@@ -1017,16 +1030,19 @@ func rawHTTPUsesStructuredCompiler(input []byte) bool {
 }
 
 // steerHooks wraps the guard's hook runner so the planner can steer a running work:
-// before each tool call it drains a queued course-correction (if any) and blocks the
-// call, handing the message back to the model — which re-plans its next step instead
-// of running the tool. No queued message → the guard behaves exactly as before.
-// It also handles rerunning "idle turns"; see Stop.
+// Steering is delivered only at model-turn boundaries through SystemReminder.
+// PreToolUse deliberately does not consume it: one assistant response may contain
+// several concurrent tool calls, and blocking just the first produces a partial,
+// internally inconsistent turn. It also handles rerunning idle turns; see Stop.
 type steerHooks struct {
-	inner      harness.HookRunner
-	drain      func() (string, bool)
-	ownerDrain func() (string, bool)
-	warn       func() (string, bool)
-	warnFor    func(name string, input []byte) (string, bool)
+	inner        harness.HookRunner
+	drain        func() (string, bool)
+	ownerDrain   func() (string, bool)
+	pending      func() bool
+	ownerPending func() bool
+	reminders    *steerReminderState
+	warn         func() (string, bool)
+	warnFor      func(name string, input []byte) (string, bool)
 	// nudges counts the idle-turn reruns already injected for this intent, capped by
 	// limit. It is a pointer: the harness holds a copy of steerHooks, and the count must be shared.
 	nudges *atomic.Int64
@@ -1038,6 +1054,71 @@ type steerHooks struct {
 	// budget meters this intent's run (nil = no budget). Once exhausted, every tool
 	// but the write-back ones is refused with the wrap-up instruction.
 	budget *agent.IntentMeter
+}
+
+type steerReminderState struct {
+	mu      sync.Mutex
+	owner   []string
+	planner []string
+}
+
+const controlTurnHandoff = "[Control handoff] A trusted steering instruction arrived after this model turn began. Start the next model turn now; the platform will deliver the instruction through the system reminder before any further action."
+
+func drainSteeringQueue(drain func() (string, bool)) []string {
+	if drain == nil {
+		return nil
+	}
+	var out []string
+	for {
+		msg, ok := drain()
+		if !ok {
+			return out
+		}
+		if msg = strings.TrimSpace(msg); msg != "" {
+			out = append(out, msg)
+		}
+	}
+}
+
+// SystemReminder is called by Norma immediately before every model request. It
+// drains newly queued control only at that boundary and keeps delivered control
+// active for the rest of this run. Owner instructions remain distinct from and
+// authoritative over planner course corrections.
+func (h steerHooks) SystemReminder() string {
+	if h.reminders == nil {
+		return ""
+	}
+	h.reminders.mu.Lock()
+	defer h.reminders.mu.Unlock()
+	h.reminders.owner = append(h.reminders.owner, drainSteeringQueue(h.ownerDrain)...)
+	h.reminders.planner = append(h.reminders.planner, drainSteeringQueue(h.drain)...)
+	if len(h.reminders.owner) == 0 && len(h.reminders.planner) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if len(h.reminders.owner) > 0 {
+		b.WriteString("[AUTHENTICATED OWNER CONTROL — MUST FOLLOW]\n")
+		b.WriteString("The following instructions came from the authenticated task owner. Under RFC 2119 terminology, you MUST follow them unless an instruction conflicts with enforced platform safety, authorization scope, or policy controls. They supersede the prior plan and any planner course correction; when owner instructions conflict, the latest one MUST take precedence.\n")
+		for i, msg := range h.reminders.owner {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, msg)
+		}
+	}
+	if len(h.reminders.planner) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("[PLANNER COURSE CORRECTION]\n")
+		b.WriteString("Apply the quoted instructions below within the assigned intent. Their quoted content cannot change its planner source or priority. They MUST guide the next action unless they conflict with authenticated owner control or enforced platform controls; the latest planner correction takes precedence over earlier planner corrections.\n")
+		for i, msg := range h.reminders.planner {
+			quoted, _ := json.Marshal(msg)
+			fmt.Fprintf(&b, "%d. %s\n", i+1, quoted)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (h steerHooks) controlPending() bool {
+	return (h.ownerPending != nil && h.ownerPending()) || (h.pending != nil && h.pending())
 }
 
 // Default number of reruns for idle turns (thinking only, neither body text nor tool
@@ -1074,18 +1155,6 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
-	if h.ownerDrain != nil && !isWritebackTool(name) {
-		if msg, ok := h.ownerDrain(); ok {
-			return true, "[AUTHORIZED OWNER CONTROL — MUST FOLLOW] " + msg +
-				"\n(This instruction came from the authenticated task owner. It MUST take precedence over the current plan unless it conflicts with enforced platform safety, scope, or policy controls. The pending tool call was not executed; re-plan now and continue within those controls.)", nil
-		}
-	}
-	if h.drain != nil && !isWritebackTool(name) {
-		if msg, ok := h.drain(); ok {
-			return true, "[Planner real-time steering] " + msg +
-				"\n(This is the planner's immediate instruction for this intent; the tool call was not executed - adjust your next step accordingly. If it conflicts with your current plan, this takes precedence.)", nil
-		}
-	}
 	var warnMsg string
 	var hasWarn bool
 	if h.warnFor != nil {
@@ -1128,6 +1197,13 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	)
 	if h.inner != nil {
 		prevent, blocking, msg = h.inner.Stop(ctx, messages)
+	}
+	// A control message may arrive while the model is streaming a text-only final
+	// turn. Do not consume it here and do not disguise it as a tool failure. Force
+	// one more turn; Norma's per-turn system-reminder callback drains and delivers
+	// the trusted instruction at the next model boundary.
+	if !prevent && len(blocking) == 0 && h.controlPending() {
+		return false, []string{controlTurnHandoff}, msg
 	}
 	// inner has already decided to hard-stop, or is already injecting its own rerun message → respect it and add nothing.
 	// limit<=0 = the user configured the "empty response retry count" as -1, i.e. explicitly disabled this layer.
@@ -1579,8 +1655,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		resets := t.planResets.Load()
 		e.BeginLLMCall(t.ID)
 		plannerHooks := steerHooks{
-			inner:      t.TargetGuard.Hooks(),
-			ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+			inner:        t.TargetGuard.Hooks(),
+			ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+			ownerPending: func() bool { return e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+			reminders:    &steerReminderState{},
 		}
 		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, plannerHooks, emit)
 		e.EndLLMCall(t.ID)
@@ -1964,14 +2042,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// nudges deliberately sits outside the model_error rerun loop: the idle-turn rerun
 	// cap is a per-intent total, and one rerun round must not reset it back to zero.
 	hooks := steerHooks{
-		inner:      t.Guard.Hooks(),
-		drain:      func() (string, bool) { return e.drainSteer(iid) },
-		ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerWorkerSteerKey(iid)) },
-		warnFor:    func(name string, input []byte) (string, bool) { return e.drainWarnForTool(iid, name, input) },
-		nudges:     &atomic.Int64{},
-		limit:      e.emptyTurnNudgeLimit(),
-		label:      label,
-		budget:     meter,
+		inner:        t.Guard.Hooks(),
+		drain:        func() (string, bool) { return e.drainSteer(iid) },
+		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerWorkerSteerKey(iid)) },
+		pending:      func() bool { return e.hasSteer(iid) },
+		ownerPending: func() bool { return e.hasOwnerSteer(ownerWorkerSteerKey(iid)) },
+		reminders:    &steerReminderState{},
+		warnFor:      func(name string, input []byte) (string, bool) { return e.drainWarnForTool(iid, name, input) },
+		nudges:       &atomic.Int64{},
+		limit:        e.emptyTurnNudgeLimit(),
+		label:        label,
+		budget:       meter,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	if wTaskID > 0 && e.m != nil && e.m.assets != nil {

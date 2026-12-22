@@ -76,11 +76,22 @@ func TestSteerHooksForwardInnerBlock(t *testing.T) {
 		t.Fatalf("PostToolUse reached the inner hooks %d times, want 1", inner.post)
 	}
 
-	// A queued steer message is delivered first; the inner hooks are not asked.
+	// A queued steer message no longer damages the tool call. The inner hook sees
+	// the call normally, and steering is delivered at the next model boundary.
 	inner = &innerHooksProbe{}
-	h = steerHooks{inner: inner, drain: func() (string, bool) { return "change course", true }, nudges: &atomic.Int64{}}
-	if block, msg, _ := h.PreToolUse(ctx, "Bash", input); !block || !strings.Contains(msg, "change course") || inner.pre != 0 {
-		t.Fatalf("steer message: block=%v msg=%q inner.pre=%d", block, msg, inner.pre)
+	delivered := false
+	h = steerHooks{inner: inner, drain: func() (string, bool) {
+		if delivered {
+			return "", false
+		}
+		delivered = true
+		return "change course", true
+	}, reminders: &steerReminderState{}, nudges: &atomic.Int64{}}
+	if block, msg, _ := h.PreToolUse(ctx, "Bash", input); block || msg != "" || inner.pre != 1 {
+		t.Fatalf("steer changed tool execution: block=%v msg=%q inner.pre=%d", block, msg, inner.pre)
+	}
+	if reminder := h.SystemReminder(); !strings.Contains(reminder, "change course") {
+		t.Fatalf("next-turn reminder=%q", reminder)
 	}
 }
 

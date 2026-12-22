@@ -509,8 +509,10 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool,
 	e.BeginLLMCall(t.ID)
 	triggers := e.filterStaleTransientHints(t.drainTriggers())
 	plannerHooks := steerHooks{
-		inner:      t.TargetGuard.Hooks(),
-		ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+		inner:        t.TargetGuard.Hooks(),
+		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+		ownerPending: func() bool { return e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+		reminders:    &steerReminderState{},
 	}
 	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, plannerHooks, emit)
 	e.EndLLMCall(t.ID)

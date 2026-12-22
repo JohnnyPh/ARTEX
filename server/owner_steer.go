@@ -10,9 +10,8 @@ import (
 )
 
 // steerTaskAgent places an authenticated owner instruction into the selected
-// live agent's trusted control queue. The hook blocks that agent's next
-// non-writeback tool call and returns the instruction to the model, so steering
-// does not require cancelling the run first.
+// live agent's trusted control queue. The current model/tool turn is left intact;
+// Norma drains the queue into the next turn's request-local system reminder.
 func (s *Server) steerTaskAgent(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -59,7 +58,7 @@ func (s *Server) steerTaskAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	role := r.PathValue("role")
-	response := map[string]any{"accepted": true, "role": role, "request_id": requestID}
+	response := map[string]any{"accepted": true, "delivery": "next_model_turn", "role": role, "request_id": requestID}
 	switch role {
 	case "worker":
 		if req.IntentID <= 0 {

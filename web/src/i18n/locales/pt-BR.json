@@ -1390,6 +1390,7 @@
   "Message sent to the agent when a tool is called (the system attaches task info, tool input and output)": "Mensagem enviada ao agente quando uma ferramenta é chamada (o sistema anexa informações da tarefa, entrada e saída da ferramenta)",
   "Message sent to the agent when the schedule fires, e.g. inspect all tasks": "Mensagem enviada ao agente quando o agendamento é disparado, por exemplo, inspecionar todas as tarefas",
   "Message sent to Worker #{id}; execution resumed immediately": "Mensagem enviada ao Worker #{id}; execução retomada imediatamente",
+  "Instruction queued for the next model turn": "Instrução enfileirada para o próximo turno do modelo",
   "Message the main agent": "Enviar mensagem ao agente principal",
   "Message the main agent; @ to reference findings, assets, and more…": "Envie uma mensagem ao agente principal; use @ para referenciar achados, ativos e muito mais…",
   "Message Worker #{id}": "Mensagem para o Worker #{id}",

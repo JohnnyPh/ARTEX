@@ -1390,6 +1390,7 @@
   "Message sent to the agent when a tool is called (the system attaches task info, tool input and output)": "Bir araç çağrıldığında ajana gönderilecek mesaj (sistem görev bilgisini, araç girdisini ve çıktısını ekler)",
   "Message sent to the agent when the schedule fires, e.g. inspect all tasks": "Zamanlama tetiklendiğinde ajana gönderilecek mesaj, örn. tüm görevleri incele",
   "Message sent to Worker #{id}; execution resumed immediately": "Mesaj gönderildi (Çalışan #{id}); yürütme hemen sürdürüldü",
+  "Instruction queued for the next model turn": "Talimat sonraki model turu için sıraya alındı",
   "Message the main agent": "Ana ajana mesaj yazın",
   "Message the main agent; @ to reference findings, assets, and more…": "Ana ajana mesaj yazın; bulgulara, varlıklara ve diğer öğelere başvurmak için @ kullanın…",
   "Message Worker #{id}": "Çalışan #{id} için mesaj yazın",

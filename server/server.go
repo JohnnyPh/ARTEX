@@ -5512,8 +5512,10 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
 			s.engine.BeginLLMCall(t.ID)
 			mainHooks := steerHooks{
-				inner:      t.TargetGuard.Hooks(),
-				ownerDrain: func() (string, bool) { return s.engine.drainOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
+				inner:        t.TargetGuard.Hooks(),
+				ownerDrain:   func() (string, bool) { return s.engine.drainOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
+				ownerPending: func() bool { return s.engine.hasOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
+				reminders:    &steerReminderState{},
 			}
 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, mainHooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)

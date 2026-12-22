@@ -2913,10 +2913,10 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 }
 
 // steerWorkTool lets the planner inject a mid-run course-correction into a running
-// work WITHOUT killing it: the message reaches the worker before its next tool call,
-// which re-plans its next step (already-gathered context is kept). For in-intent
-// nudges ("stop doing X, focus on Y"); if the whole direction is wrong use kill_work
-// + a new intent.
+// work WITHOUT killing it: the current tool batch completes unchanged, then the
+// message reaches the worker's next model turn through the system reminder and it
+// re-plans (already-gathered context is kept). For in-intent nudges ("stop doing X,
+// focus on Y"); if the whole direction is wrong use kill_work + a new intent.
 func (t *ToolSet) steerWorkTool() actool.CoreTool {
 	return t.writeExpTool("steer_work", "Inject a course-correction instruction into a running intent (work) in real time, without interrupting it or losing progress: the worker receives your instruction before its next action and adjusts accordingly. For [in-intent] corrections like 'stop doing X, focus on Y'; if the whole direction is wrong, use kill_work and dispatch a new intent instead. Check what it's doing with get_worker_output first.",
 		obj(map[string]any{
