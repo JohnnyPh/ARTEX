@@ -1466,6 +1466,7 @@ export function SessionsTab({
       dispatch({ type: "messageSendStarted" });
       api
         .steerTaskAgent(taskId, "mainagent", text, requestId)
+        .then(() => toast.success(t("Instruction queued for the next model turn")))
         .catch((e) => {
           dispatch({ type: "messageSendFailed", input: text, attachments: atts });
           toast.error(t("Send failed: {error}", { error: (e as Error).message || t("please retry later") }));
@@ -1522,6 +1523,8 @@ export function SessionsTab({
         dispatch({ type: "workerMessageSent" });
         if (resumeWorker) {
           toast.success(t("Message sent to Worker #{id}; execution resumed immediately", { id: intentId! }));
+        } else {
+          toast.success(t("Instruction queued for the next model turn"));
         }
       })
       .catch((error) => {
