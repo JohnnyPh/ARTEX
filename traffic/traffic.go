@@ -211,15 +211,20 @@ const (
 	maxBlobRead = 8 * 1024
 	// autoVacuumIncremental is SQLite's numeric value for auto_vacuum=incremental.
 	autoVacuumIncremental = 2
+	// retentionDeleteBatch bounds one retention transaction. deleteWhere also
+	// updates the contentless FTS index, so deleting tens of thousands of rows in
+	// one transaction can hold wmu for minutes and stop the proxy from returning
+	// otherwise healthy responses. The mutex is released between batches.
+	retentionDeleteBatch = 64
 	// reclaimChunkPages bounds how much index space one locked step returns to the
-	// filesystem (pages are 4KiB, so ~32MB). Reclamation holds the write lock, and
+	// filesystem (pages are 4KiB, so ~1MB). Reclamation holds the write lock, and
 	// record() runs before go-mitmproxy replies to the client, so an unbounded
 	// pass would stall the very requests being recorded.
-	reclaimChunkPages = 8192
+	reclaimChunkPages = 256
 	// reclaimMergePages bounds the full-text merge done alongside each chunk.
 	// Deleting from a contentless_delete index only writes tombstones; merging is
 	// what discards them, and left undone the index grows on every deletion.
-	reclaimMergePages = 256
+	reclaimMergePages = 8
 	// reclaimMergeSteps bounds how many merges one reclamation performs. fts5
 	// offers no way to ask whether an index has settled — its special INSERT
 	// registers a row change of its own, so change counting cannot tell a real
@@ -229,10 +234,10 @@ const (
 	// reclaimMaxSteps backstops the loop. Both merging and incremental_vacuum are
 	// documented to stop making progress eventually, but a reclamation that cannot
 	// converge must give up rather than spin holding the write lock.
-	reclaimMaxSteps = 512
+	reclaimMaxSteps = 128
 	// reclaimBudget caps one background reclamation. Deleting a busy host can free
 	// gigabytes, and the next deletion resumes wherever this one stopped.
-	reclaimBudget = 5 * time.Minute
+	reclaimBudget = 30 * time.Second
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -253,7 +258,8 @@ type Traffic struct {
 	sigCacheMu         sync.Mutex
 	sigCacheGen        uint64
 	sigCache           map[string]signalCacheEntry
-	sigScanBeforeCache func() // test-only hook invoked after SQLite scan, before caching
+	sigScanBeforeCache func()      // test-only hook invoked after SQLite scan, before caching
+	retentionBatchDone func(int64) // test-only hook invoked between unlocked retention batches
 	seq                atomic.Int64
 	proxy              *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
@@ -410,7 +416,12 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable(), captureToken: rand.Text(), taskAuthKey: []byte(rand.Text())}
+	captureToken, err := loadOrCreateCaptureToken(dir)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load capture token: %w", err)
+	}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable(), captureToken: captureToken, taskAuthKey: []byte(rand.Text())}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -2169,42 +2180,75 @@ func (t *Traffic) DeleteOlderThan(cutoffUnix int64) (int64, error) {
 	if cutoffUnix <= 0 {
 		return 0, errors.New("traffic retention cutoff must be positive")
 	}
+	// Stage legacy host trees once, then delete the SQLite rows in bounded
+	// transactions. A new capture never writes a legacy tree, so releasing wmu
+	// between batches cannot repopulate a staged directory. If a later batch
+	// fails, restore the trees for any expired legacy rows still present.
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
-	// Only a host whose every exchange is expired may have its legacy tree
-	// staged: a directory shared with a retained row still holds its bodies.
 	legacy, err := t.hostTrees(`ts < ? AND host NOT IN (SELECT host FROM exchanges WHERE ts >= ?)`, cutoffUnix, cutoffUnix)
 	if err != nil {
-		return 0, err
-	}
-	tx, err := t.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `ts < ?`, cutoffUnix)
-	if err != nil {
+		t.wmu.Unlock()
 		return 0, err
 	}
 	stageDir, moves, err := t.stageTrees(legacy)
+	t.wmu.Unlock()
 	if err != nil {
-		return 0, errors.Join(err, t.restoreTrees(stageDir, moves))
+		t.wmu.Lock()
+		restoreErr := t.restoreTrees(stageDir, moves)
+		t.wmu.Unlock()
+		return 0, errors.Join(err, restoreErr)
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, errors.Join(fmt.Errorf("commit traffic retention deletion: %w", err), t.restoreTrees(stageDir, moves))
+	restore := func(cause error) error {
+		t.wmu.Lock()
+		restoreErr := t.restoreTrees(stageDir, moves)
+		t.wmu.Unlock()
+		return errors.Join(cause, restoreErr)
+	}
+
+	var deleted int64
+	for {
+		t.wmu.Lock()
+		tx, beginErr := t.db.Begin()
+		if beginErr != nil {
+			t.wmu.Unlock()
+			return deleted, restore(beginErr)
+		}
+		n, deleteErr := t.deleteWhere(tx,
+			`rowid IN (SELECT rowid FROM exchanges WHERE ts < ? ORDER BY ts,rowid LIMIT ?)`,
+			cutoffUnix, retentionDeleteBatch)
+		if deleteErr == nil {
+			deleteErr = tx.Commit()
+		}
+		if deleteErr != nil {
+			_ = tx.Rollback()
+		}
+		t.wmu.Unlock()
+		if deleteErr != nil {
+			return deleted, restore(fmt.Errorf("commit traffic retention batch: %w", deleteErr))
+		}
+		deleted += n
+		if t.retentionBatchDone != nil {
+			t.retentionBatchDone(deleted)
+		}
+		if n < retentionDeleteBatch {
+			break
+		}
 	}
 	t.clearSignalCache()
-	if n > 0 {
+	if deleted > 0 {
 		t.invalidateCausalState()
 	}
 	t.reapStage(stageDir)
-	if n > 0 {
+	if deleted > 0 {
 		t.reclaim()
+		t.wmu.Lock()
 		if err := t.gcBlobs(); err != nil {
-			return n, err
+			t.wmu.Unlock()
+			return deleted, err
 		}
+		t.wmu.Unlock()
 	}
-	return n, nil
+	return deleted, nil
 }
 
 // DeleteAll removes every recorded exchange — the page's clear-everything
@@ -2905,14 +2949,15 @@ func (t *Traffic) reclaim() {
 				slog.Info("[traffic] index space reclamation unfinished, will continue on the next deletion", "reason", "time budget", "budget", reclaimBudget)
 				return
 			}
+			// Give a recorder already waiting on wmu a scheduling point before the
+			// maintenance loop tries the next chunk.
+			time.Sleep(5 * time.Millisecond)
 		}
-		// Truncating the log is what makes the reclamation visible on disk: in WAL
-		// mode the freed pages are recorded there first, and a PASSIVE checkpoint
-		// would leave the log itself sitting at its high-water mark.
-		t.wmu.Lock()
-		defer t.wmu.Unlock()
+		// Do not hold wmu for the checkpoint. SQLite may return BUSY when a live
+		// writer wins; that is preferable to putting every proxy response behind a
+		// multi-gigabyte WAL truncation, and the next reclamation retries it.
 		if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			slog.Error("[traffic] failed to truncate WAL", "err", err)
+			slog.Error("[traffic] failed to checkpoint WAL", "err", err)
 		}
 	})
 }

@@ -49,6 +49,57 @@ func TestDeleteOlderThanRejectsNonPositiveCutoff(t *testing.T) {
 	}
 }
 
+// More than two batches exercises the bounded retention loop rather than only
+// its final short transaction.
+func TestDeleteOlderThanRunsInBatches(t *testing.T) {
+	tr, _ := openTraffic(t)
+	want := retentionDeleteBatch*2 + 1
+	for i := 0; i < want; i++ {
+		tr.record(newFlow("old.example.com", "GET", "/old", nil, []byte("old"), withRespType("application/octet-stream")))
+	}
+	if _, err := tr.DB().Exec(`UPDATE exchanges SET ts=100`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := tr.DeleteOlderThan(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(want) {
+		t.Fatalf("DeleteOlderThan deleted %d rows, want %d", n, want)
+	}
+	if left, err := tr.Count(); err != nil || left != 0 {
+		t.Fatalf("Count = (%d,%v), want (0,nil)", left, err)
+	}
+}
+
+func TestDeleteOlderThanReleasesRecorderBetweenBatches(t *testing.T) {
+	tr, _ := openTraffic(t)
+	for i := 0; i < retentionDeleteBatch+1; i++ {
+		tr.record(newFlow("old.example.com", "GET", "/old", nil, []byte("old"), withRespType("application/octet-stream")))
+	}
+	if _, err := tr.DB().Exec(`UPDATE exchanges SET ts=100`); err != nil {
+		t.Fatal(err)
+	}
+	recorded := false
+	tr.retentionBatchDone = func(deleted int64) {
+		if recorded || deleted < retentionDeleteBatch {
+			return
+		}
+		recorded = true
+		tr.record(newFlow("during.example.com", "GET", "/live", nil, []byte("live"), withRespType("application/octet-stream")))
+	}
+	n, err := tr.DeleteOlderThan(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != retentionDeleteBatch+1 || !recorded {
+		t.Fatalf("DeleteOlderThan=(%d,%v), recorded between batches=%v", n, err, recorded)
+	}
+	if left, err := tr.Count(); err != nil || left != 1 {
+		t.Fatalf("Count = (%d,%v), want the interleaved live exchange", left, err)
+	}
+}
+
 // A legacy host directory shared by an expired and a retained exchange must
 // survive retention: staging the whole directory would remove retained bodies.
 func TestDeleteOlderThanKeepsLegacyTreeWithRetainedRow(t *testing.T) {
