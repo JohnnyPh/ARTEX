@@ -27,6 +27,8 @@ var wantPublicRoutes = []string{
 	"POST /api/auth/logout",
 	"GET /api/health",
 	"GET /api/ready",
+	"POST /api/internal/pppoe-redial/begin",
+	"POST /api/internal/pppoe-redial/complete",
 }
 
 // Every API route is registered with a permission, and the public ones are
