@@ -87,3 +87,28 @@ func TestAutomaticPPPoERedialRequiresToken(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestAutomaticPPPoERedialRoutesUseMaintenanceTokenWithoutSession(t *testing.T) {
+	t.Setenv(pppoeMaintenanceTokenEnv, "test-maintenance-token")
+	s := &Server{
+		engine: NewEngine(nil),
+		jwtKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+	h := s.Handler()
+
+	begin := httptest.NewRequest(http.MethodPost, "/api/internal/pppoe-redial/begin", strings.NewReader(`{}`))
+	begin.Header.Set("X-ARTEX-Maintenance-Token", "test-maintenance-token")
+	beginRec := httptest.NewRecorder()
+	h.ServeHTTP(beginRec, begin)
+	if beginRec.Code != http.StatusOK {
+		t.Fatalf("begin status=%d body=%s", beginRec.Code, beginRec.Body.String())
+	}
+
+	complete := httptest.NewRequest(http.MethodPost, "/api/internal/pppoe-redial/complete", strings.NewReader(`{"success":false}`))
+	complete.Header.Set("X-ARTEX-Maintenance-Token", "test-maintenance-token")
+	completeRec := httptest.NewRecorder()
+	h.ServeHTTP(completeRec, complete)
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("complete status=%d body=%s", completeRec.Code, completeRec.Body.String())
+	}
+}
