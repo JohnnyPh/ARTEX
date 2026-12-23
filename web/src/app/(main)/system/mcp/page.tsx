@@ -495,7 +495,7 @@ export default function MCPPage() {
             <CardContent className="grid gap-3">
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0
-                  ? t("{count} tools", { count: s.tools.length })
+                  ? t("{tools} tools · {calls} calls", { tools: s.tools.length, calls: s.calls ?? 0 })
                   : t("No tools discovered yet")}
               </p>
               <div className="grid gap-2" data-card-click-ignore>

@@ -23,13 +23,13 @@ var noTargetTools = strSet(
 	"web_search",
 	"network_access", // explicit intent/approval request; never performs a connection
 	"path_access",    // filesystem grant request; the path is not a network target
-	"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep",
+	"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "view_image",
 	"TodoWrite", "sleep", "TaskOutput", "TaskStop", "TaskList",
 	// exploration graph, assets, findings, goals (agent.ToolSet)
 	"report_planning_wait", "list_planning_continuations", "get_intent_context",
 	"graph_overview", "lease_status", "wait_for_lease", "task_brief", "list_findings", "list_facts", "node_detail", "expand_digest",
 	"get_worker_output", "get_worker_trace", "search_all_worker_traces",
-	"add_hint", "add_intent", "upsert_hypothesis", "record_capability", "steer_work", "kill_work",
+	"add_hint", "add_intent", "upsert_hypothesis", "record_capability", "steer_work", "kill_work", "resume_work",
 	"set_goals", "set_constraints", "list_goals", "prove_goal", "goal_met",
 	"insert_assets", "add_company_scope", "add_task_scope", "list_assets",
 	"list_untested_assets", "list_companies", "report_finding", "record_fact",

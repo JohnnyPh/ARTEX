@@ -143,7 +143,8 @@ function SkillsOverview({
     const totalCalls = skills.reduce((n, s) => n + s.calls, 0);
     const used = skills.filter((s) => s.calls > 0);
     const ranked = [...used].sort((a, b) => b.calls - a.calls);
-    const neverUsed = skills.filter((s) => s.calls === 0);
+    const neverUsed = skills.filter((s) => s.calls === 0 && (s.visible_agents?.length ?? 0) > 0);
+    const unassigned = skills.filter((s) => (s.visible_agents?.length ?? 0) === 0);
     const recent = skills
       .filter((s) => s.last_used)
       .sort((a, b) => (a.last_used! < b.last_used! ? 1 : -1))
@@ -155,6 +156,7 @@ function SkillsOverview({
       ranked,
       topCalls: ranked[0]?.calls ?? 0,
       neverUsed,
+      unassigned,
       recent,
       missingCalls,
     };
@@ -178,6 +180,7 @@ function SkillsOverview({
       value: agg.neverUsed.length,
       hint: agg.neverUsed.length > 0 ? t("never loaded by any agent") : t("all used"),
     },
+    { label: t("Unassigned"), value: agg.unassigned.length },
     {
       label: t("Missed calls"),
       value: agg.missingCalls,
@@ -197,7 +200,7 @@ function SkillsOverview({
       </div>
 
       {/* stat cards */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         {stats.map((s) => (
           <div key={s.label} className="rounded-lg border p-3">
             <p className="text-2xl font-semibold tabular-nums">{s.value}</p>
@@ -241,7 +244,7 @@ function SkillsOverview({
         )}
       </div>
 
-      <div className="grid gap-6 sm:grid-cols-2">
+      <div className="grid gap-6 sm:grid-cols-3">
         {/* recent calls */}
         <div className="space-y-2">
           <Label className="text-xs text-muted-foreground">{t("Recent calls")}</Label>
@@ -279,6 +282,29 @@ function SkillsOverview({
           ) : (
             <div className="flex flex-wrap gap-1.5">
               {agg.neverUsed.map((s) => (
+                <button key={s.name} type="button" onClick={() => onSelect(s.name)} title={s.name}>
+                  <Badge
+                    variant="outline"
+                    className="max-w-[12rem] cursor-pointer truncate font-mono text-xs font-normal hover:bg-muted"
+                  >
+                    {s.name}
+                  </Badge>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <Label className="text-xs text-muted-foreground">
+            {t("Unassigned")}
+            {agg.unassigned.length > 0 && <span className="ms-1 font-normal"> ({agg.unassigned.length})</span>}
+          </Label>
+          {agg.unassigned.length === 0 ? (
+            <p className="text-muted-foreground text-xs">{t("none")}</p>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {agg.unassigned.map((s) => (
                 <button key={s.name} type="button" onClick={() => onSelect(s.name)} title={s.name}>
                   <Badge
                     variant="outline"
