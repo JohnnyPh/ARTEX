@@ -46,6 +46,7 @@ import {
   systemSettingsPageReducer,
 } from "./_state/system-settings-page.reducer";
 import { NoiseProfileCard } from "./noise-profile-card";
+import { PPPoERedialCard } from "./pppoe-redial-card";
 import { ProxyPoolCard } from "./proxy-pool-card";
 import { SSRFVerificationCard } from "./ssrf-verification-card";
 
@@ -501,6 +502,7 @@ export default function SystemSettingsPage() {
         </Card>
 
         <NoiseProfileCard />
+        <PPPoERedialCard />
         <DNSLogCard />
         <SSRFVerificationCard />
 
