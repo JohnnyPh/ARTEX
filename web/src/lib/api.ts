@@ -95,6 +95,8 @@ import type {
   NotificationFilter,
   NotificationMeta,
   PoCBundleResponse,
+  PPPoERedialResponse,
+  PPPoERedialStatus,
   PromptVar,
   PromptVersion,
   ProxyPoolEntry,
@@ -1361,6 +1363,8 @@ export const api = {
   // A read that must reach the server, never the HTTP cache.
   settingsFresh: (signal?: AbortSignal) => http<Settings>(`/settings`, { cache: "no-store", signal }),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  pppoeRedialStatus: () => get<PPPoERedialStatus>(`/settings/pppoe-redial`),
+  redialPPPoE: () => post<PPPoERedialResponse>(`/settings/pppoe-redial`, {}),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
