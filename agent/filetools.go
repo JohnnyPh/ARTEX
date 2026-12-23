@@ -46,7 +46,7 @@ var confinedFileToolNames = map[string]func(*workRoot, json.RawMessage, *actool.
 // live in). Every agent kind builds its tool set from it.
 func defaultTools(base string) []actool.CoreTool {
 	all := actool.DefaultTools()
-	out := make([]actool.CoreTool, 0, len(all))
+	out := make([]actool.CoreTool, 0, len(all)+1)
 	for _, t := range all {
 		if run, ok := confinedFileToolNames[t.Name()]; ok {
 			t = &confinedFileTool{CoreTool: t, base: base, run: run}
@@ -55,6 +55,9 @@ func defaultTools(base string) []actool.CoreTool {
 		}
 		out = append(out, t)
 	}
+	// The model can inspect an image already present in its confined workspace.
+	// This is a read-only sibling of Read: it adds no filesystem or network reach.
+	out = append(out, &confinedFileTool{CoreTool: newViewImageTool(), base: base, run: runConfinedViewImage})
 	return out
 }
 

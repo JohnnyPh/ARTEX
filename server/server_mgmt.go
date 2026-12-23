@@ -1047,6 +1047,13 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	for _, m := range ms {
 		m.Env = maskMCPEnv(m.Env)
 	}
+	if counts, last, usageErr := pg.MCPUsageCounts(); usageErr != nil {
+		slog.Warn("[mcp] failed to read call stats", "err", usageErr)
+	} else {
+		for _, m := range ms {
+			m.Calls, m.LastUsed = counts[m.ID], last[m.ID]
+		}
+	}
 	writeJSON(w, 200, map[string]any{"servers": ms})
 }
 
@@ -1250,8 +1257,9 @@ type skillFileNode struct {
 	// was never invoked — the ledger only has rows for skills agents actually loaded.
 	Calls    int        `json:"calls"`
 	Tasks    int        `json:"tasks"`
-	Agents   []string   `json:"usage_agents"`
-	LastUsed *time.Time `json:"last_used,omitempty"`
+	Agents        []string   `json:"usage_agents"`
+	VisibleAgents []int64    `json:"visible_agents"`
+	LastUsed      *time.Time `json:"last_used,omitempty"`
 }
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
@@ -1273,6 +1281,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	// Usage is best-effort decoration: a ledger read failure leaves the counts at
 	// zero rather than failing the skill list itself.
 	statBySkill := map[string]db.SkillStat{}
+	visibleBySkill := map[string][]int64{}
 	if s.m.pg != nil {
 		stats, err := s.m.pg.SkillStats()
 		if err != nil {
@@ -1281,6 +1290,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 		for _, st := range stats {
 			statBySkill[st.Skill] = st
 		}
+		visibleBySkill, _ = s.m.pg.SkillVisibilityByName()
 	}
 	nodes := []skillFileNode{}
 	for _, e := range entries {
@@ -1288,7 +1298,10 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		dirName := e.Name()
-		node := skillFileNode{Name: dirName, Agents: []string{}}
+		node := skillFileNode{Name: dirName, Agents: []string{}, VisibleAgents: visibleBySkill[dirName]}
+		if node.VisibleAgents == nil {
+			node.VisibleAgents = []int64{}
+		}
 		if st, ok := statBySkill[dirName]; ok {
 			node.Calls, node.Tasks, node.Agents, node.LastUsed = st.Calls, st.Tasks, st.Agents, st.LastUsed
 		}

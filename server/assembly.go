@@ -200,7 +200,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 					// second translation for a task container turns a valid
 					// /workspace path into an inaccessible /app/data/tasks/<id> path.
 					tool = wrapMCPWorkspacePathTool(tool, !shared && sandboxBlocksStdioMCP(dial))
-					extra = append(extra, agent.DecorateTool(tool, desc, nil))
+					// MCP tools have no catalog row, so ToolResolve cannot meter them.
+					// Meter the real inner tool here: deferred calls arrive through
+					// ExecuteExtraTool, but stats should name the MCP tool actually run.
+					tool = meterTool(agent.DecorateTool(tool, desc, nil), pg, t.Name(), a.Key, agent.RunInfoFrom(ctx))
+					extra = append(extra, tool)
 					allNames = append(allNames, t.Name())
 					if k := mcpGateKey(m.Name); k != "" {
 						serverTools[k] = append(serverTools[k], t.Name())

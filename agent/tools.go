@@ -194,6 +194,9 @@ type ToolSet struct {
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
 	steerWork func(intentID int64, msg string) error
+	// resumeWork, if set, reopens blocked/exhausted/stopped work so a worker can
+	// claim it with its transcript and graph writes preserved. nil = unavailable.
+	resumeWork func(intentID int64) error
 	// workerCapacity returns the worker-loop count captured when this task
 	// started. Planner ToolSets use it to expose and enforce live dispatch slots.
 	workerCapacity func() int
@@ -2963,6 +2966,49 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 		})
 }
 
+// resumeWorkTool reopens a terminal-but-rerunnable intent instead of creating a
+// near-duplicate direction. Planner calls are slot-gated; the human-facing main
+// agent may explicitly queue the requested recovery even while every slot is busy.
+func (t *ToolSet) resumeWorkTool() actool.CoreTool {
+	return t.writeExpTool("resume_work", "Resume a blocked, exhausted, or stopped intent (work) with its prior transcript and graph writes preserved. Inspect get_worker_trace first. Use this for a transient/repaired model or API failure and other genuinely recoverable interruptions; do not create an equivalent replacement intent. Do not retry an unchanged authentication, context-window, budget, policy, or persistent provider failure in a loop.",
+		obj(map[string]any{"intent_id": idp("the id of the blocked, exhausted, or stopped intent to resume (= the work handle)")}, "intent_id"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.resumeWork == nil {
+				return actool.Errorf("resume_work is currently unavailable"), nil
+			}
+			var a struct {
+				IntentID json.RawMessage `json:"intent_id"`
+			}
+			_ = json.Unmarshal(in, &a)
+			id := pid(a.IntentID)
+			if id <= 0 {
+				return actool.Errorf("intent_id is required"), nil
+			}
+			node, err := t.ts.GetNode(id)
+			if err != nil || node == nil || node.Kind != db.KindIntent {
+				return actool.Errorf("intent_id must be an intent of this task (related-task intents are read-only)"), nil
+			}
+			switch node.State {
+			case "blocked", "exhausted", "stopped":
+			default:
+				return actool.Errorf("only blocked, exhausted, or stopped intents can be resumed"), nil
+			}
+			if t.workerCapacity != nil {
+				slots, err := t.workerSlots()
+				if err != nil {
+					return actool.Errorf("live worker slot usage is unavailable; the intent was not resumed: " + err.Error()), nil
+				}
+				if slots.Capacity > 0 && slots.Available < 1 {
+					return actool.Errorf(fmt.Sprintf("no live worker slot is available: capacity=%d running=%d ready=%d available=%d. Keep the existing work and resume this intent after a slot frees.", slots.Capacity, slots.Running, slots.Ready, slots.Available)), nil
+				}
+			}
+			if err := t.resumeWork(id); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return actool.Text(fmt.Sprintf("intent %d reopened; a worker will resume it from the preserved transcript when claimed", id)), nil
+		})
+}
+
 // steerWorkTool lets the planner inject a mid-run course-correction into a running
 // work WITHOUT killing it: the current tool batch completes unchanged, then the
 // message reaches the worker's next model turn through the system reminder and it
@@ -3349,7 +3395,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.upsertHypothesis(), t.recordCapability(), t.addIntent(), t.reportPlanningWait(), t.listPlanningContinuations(), t.proveGoal(), t.goalMet(),
-		t.killWorkTool(), t.steerWorkTool(),
+		t.killWorkTool(), t.steerWorkTool(), t.resumeWorkTool(),
 		// report_finding: if the planner itself has confirmed a finding during
 		// situational assessment, it can register it directly (same tool as the worker's).
 		t.addFinding(),

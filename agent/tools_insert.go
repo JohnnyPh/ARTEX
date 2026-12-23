@@ -835,8 +835,9 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// The human-facing main agent can start work with add_intent, course-correct it
-		// with steer_work, or stop it with kill_work.
-		t.killWorkTool(), t.steerWorkTool(),
+		// with steer_work, stop it with kill_work, or recover a terminal run with
+		// resume_work while keeping its transcript and graph writes.
+		t.killWorkTool(), t.steerWorkTool(), t.resumeWorkTool(),
 		// set_goals: the human can add a new final goal to this task at runtime (the
 		// planner re-judges completion accordingly).
 		t.setGoals(),

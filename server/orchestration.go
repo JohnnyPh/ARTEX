@@ -865,10 +865,10 @@ func (s *Server) reseedMainAgentPrompt() {
 }
 
 // reseedMainAgentControlPrompt updates only an untouched prior default. A user
-// customized prompt is left byte-for-byte unchanged; the kill_work tool remains
-// available through its binding and self-description.
+// customized prompt is left byte-for-byte unchanged; the control tools remain
+// available through their bindings and self-descriptions.
 func (s *Server) reseedMainAgentControlPrompt() {
-	const flag = "mainagent_prompt_work_control_v1"
+	const flag = "mainagent_prompt_work_control_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -878,7 +878,7 @@ func (s *Server) reseedMainAgentControlPrompt() {
 		return
 	}
 	tmpl := agent.BuiltinPromptSeeds()["mainagent"]
-	const added = "\n   - The human wants to stop a running intent entirely → inspect it with get_worker_output, then use kill_work. Use add_intent to start replacement work only when the human asks for a replacement direction."
+	const added = "\n   - The human wants to resume a blocked/exhausted/stopped worker → inspect get_worker_trace, then use resume_work on that same intent. Preserve its existing graph evidence; do not create a duplicate replacement. If the underlying authentication/configuration/policy/context failure is unchanged, warn the human that the resumed run may fail again, but honor an explicit resume request."
 	previous := strings.Replace(tmpl, added, "", 1)
 	cur, err := s.m.pg.CurrentPrompt(a.ID)
 	if err != nil || cur != previous {
@@ -1118,12 +1118,12 @@ func (s *Server) seedPlannerDefaultBindings() {
 // PlannerTools/MainAgentTools; this migration changes only the requested
 // planner/mainagent memberships and leaves every other tool binding untouched.
 func (s *Server) seedWorkControlBindings() {
-	const flag = "planner_main_work_control_v1"
+	const flag = "planner_main_work_control_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
 	for _, agentKey := range []string{"planner", "mainagent"} {
-		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"add_intent", "steer_work", "kill_work"}); err != nil {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"add_intent", "steer_work", "kill_work", "resume_work"}); err != nil {
 			log.Printf("[%s] work-control default bindings failed: %v", agentKey, err)
 			return
 		}

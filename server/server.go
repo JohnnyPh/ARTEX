@@ -1699,9 +1699,10 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, result)
 }
 
-// rerunIntent re-runs an intent that did not succeed (blocked/exhausted/stopped): it is set back to open, the worker
-// re-claims it and runs from scratch (facts/findings/assets already written back to the graph are kept); a terminal/paused task is revived as a side effect.
-// Powers "click continue on an errored work" — one-click retry after network/LLM jitter caused a blocked state.
+// rerunIntent resumes an intent that did not succeed (blocked/exhausted/stopped):
+// it is set back to open, then a worker re-claims it with the prior transcript and
+// graph writes preserved; a terminal/paused task is revived as a side effect.
+// Powers both the owner UI and the planner/mainagent resume_work tool.
 func restoreRerunIntent(t *Task, before *db.Node) error {
 	if t == nil || before == nil {
 		return fmt.Errorf("missing intent rollback snapshot")
@@ -1710,6 +1711,49 @@ func restoreRerunIntent(t *Task, before *db.Node) error {
 		return t.Store.SetIntentBlockedReason(before.ID, before.BlockedReason)
 	}
 	return t.Store.SetIntentState(before.ID, before.State)
+}
+
+// resumeIntentWork is the single transactional recovery path shared by HTTP and
+// agent tools. status is the HTTP status the handler should use on failure.
+func (s *Server) resumeIntentWork(t *Task, iid int64) (queued bool, status int, err error) {
+	if t == nil {
+		return false, http.StatusNotFound, fmt.Errorf("task not found")
+	}
+	if !s.engine.beginTaskOperation(t.ID) {
+		return false, http.StatusConflict, fmt.Errorf("task is being deleted; cannot resume intents")
+	}
+	defer s.engine.decInflight(t.ID)
+	if err := s.checkSandboxCleanup(t.ID); err != nil {
+		return false, http.StatusConflict, err
+	}
+	before, err := t.Store.GetNode(iid)
+	if err != nil {
+		return false, http.StatusInternalServerError, err
+	}
+	if before == nil || before.Kind != db.KindIntent {
+		return false, http.StatusNotFound, fmt.Errorf("intent not found")
+	}
+	reopened, err := t.Store.ReopenIntent(iid)
+	if err != nil {
+		return false, http.StatusInternalServerError, err
+	}
+	if !reopened {
+		return false, http.StatusConflict, fmt.Errorf("intent is not in a resumable state (only blocked/exhausted/stopped can be resumed)")
+	}
+	queued, err = s.admitTask(t, "resume")
+	if err != nil {
+		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
+			err = fmt.Errorf("%w; restore intent %d after admission failure: %v", err, iid, rollbackErr)
+		}
+		return false, http.StatusInternalServerError, err
+	}
+	log.Printf("[task] #%s intent #%d reopened (resume)", t.ID, iid)
+	return queued, http.StatusOK, nil
+}
+
+func (s *Server) resumeWorkForTask(t *Task, iid int64) error {
+	_, _, err := s.resumeIntentWork(t, iid)
+	return err
 }
 
 func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
@@ -1723,38 +1767,11 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad intent id")
 		return
 	}
-	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "task is being deleted; cannot rerun intents")
-		return
-	}
-	defer s.engine.decInflight(t.ID)
-	if err := s.checkSandboxCleanup(t.ID); err != nil {
-		writeErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	before, err := t.Store.GetNode(iid)
+	queued, status, err := s.resumeIntentWork(t, iid)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, status, err.Error())
 		return
 	}
-	reopened, err := t.Store.ReopenIntent(iid)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if !reopened {
-		writeErr(w, 409, "intent is not in a rerunnable state (only blocked/exhausted/stopped can be rerun)")
-		return
-	}
-	queued, err := s.admitTask(t, "resume")
-	if err != nil {
-		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
-			err = fmt.Errorf("%w; restore intent %d after admission failure: %v", err, iid, rollbackErr)
-		}
-		writeErr(w, 500, err.Error())
-		return
-	}
-	log.Printf("[task] #%s intent #%d reopened (rerun)", t.ID, iid)
 	writeJSON(w, 200, map[string]any{"id": t.ID, "reopened": iid, "queued": queued})
 }
 

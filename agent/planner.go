@@ -39,6 +39,7 @@ type Planner struct {
 	maxTurns          int                                    // max agent turns per run (0 = unlimited)
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	resumeWork        func(intentID int64) error             // server callback to reopen terminal recoverable work (nil = off)
 	workerCapacity    func(taskID int64) int                 // live task pool size captured when its worker loops started
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
@@ -169,6 +170,10 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetResumeWork wires the server recovery callback so the planner can reopen a
+// recoverable terminal intent instead of generating a duplicate replacement.
+func (p *Planner) SetResumeWork(fn func(intentID int64) error) { p.resumeWork = fn }
 
 // SetWorkerCapacity wires the actual per-task worker-loop count. It is sampled
 // on every planning round because different tasks may have started under
@@ -697,7 +702,7 @@ func plannerSystem(goal, dataDir, workDir string) string {
 
 func plannerSystemWithMode(goal, dataDir, workDir string, compact bool) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + plannerCompactSystemNote(compact) + plannerWorkerSlotsRule + untrustedDataRules + plannerPlatformVoiceRule + plannerUnlockedChainsRule + plannerHistoryReadsRule + artifactSpec(workDir) + noiseProfileBlock()
+	return body + plannerCompactSystemNote(compact) + plannerWorkerSlotsRule + plannerWorkerRecoveryRule + untrustedDataRules + plannerPlatformVoiceRule + plannerUnlockedChainsRule + plannerHistoryReadsRule + artifactSpec(workDir) + noiseProfileBlock()
 }
 
 // plannerWorkerSlotsRule is code-owned so customized planner prompts receive
@@ -706,6 +711,13 @@ const plannerWorkerSlotsRule = `
 
 ## Live Worker Slot Guidance
 Treat worker_slots.available from this round's situation as the dispatch budget. Running and ready intents already consume capacity. Prefer steering an active worker or waiting for its result when a proposed direction overlaps existing work; create only materially distinct intents. Keep one add_intent batch within the available slots (and at most four). The tool rechecks the live counts before writing.`
+
+// plannerWorkerRecoveryRule is code-owned so customized prompts receive the
+// same conservative recovery policy without their editable body being replaced.
+const plannerWorkerRecoveryRule = `
+
+## Worker Recovery Guidance
+When blocked/exhausted/stopped work may have ended because of a model or API failure, inspect get_worker_trace before acting. A connection reset, timeout, cooled-down 429, transient provider 5xx, or a dependency that the operator has repaired can justify resume_work when the work remains useful and incomplete. Resume the same intent instead of creating an equivalent intent. Respect worker_slots.available; if no slot is free, wait for active work to finish. Do not loop resume_work when authentication/configuration, context-window or budget limits, policy/egress denial, or the same persistent provider failure remains unchanged; report the prerequisite, switch the affected model/tactic, or wait for operator action. Evidence already written to the graph remains valid, so use the trace to avoid repeating completed steps.`
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
 // steps (so users can see how it reads the situation and judges goals — the
@@ -795,8 +807,9 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	}
 	tsx.SetStatefulGuard(intercept.StatefulGuardFromContext(ctx))
 	tsx.SetCoverageEnabled(coverageOn(as, taskID))
-	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
-	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	tsx.killWork = p.killWork     // enable kill_work tool (nil = unavailable)
+	tsx.steerWork = p.steerWork   // enable steer_work tool (nil = unavailable)
+	tsx.resumeWork = p.resumeWork // enable resume_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

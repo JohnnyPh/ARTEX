@@ -893,6 +893,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetPassiveSignals(s.taskPassiveTrafficSignals) // zero-token passive leads from recorded traffic on declared scope hosts
 	pl.SetProxyStacks(s.taskProxyStacks)              // field-aware passive proxy-stack topology on declared scope assets
 	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetResumeWork(func(intentID int64) error { return s.resumeWorkForTask(t, intentID) })
 	pl.SetWorkerCapacity(s.engine.WorkerCapacity)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
@@ -916,6 +917,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetKillWork(s.engine.KillWork)
 	main.SetSteerWork(s.engine.SteerWork) // steer_work: real-time course correction on running work by a human
+	main.SetResumeWork(func(intentID int64) error { return s.resumeWorkForTask(t, intentID) })
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,

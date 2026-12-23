@@ -326,10 +326,16 @@ func TestConfinedFileToolsKeepSDKContract(t *testing.T) {
 		sdk[tl.Name()] = tl
 	}
 	got := defaultTools(t.TempDir())
-	if len(got) != len(sdk) {
-		t.Fatalf("defaultTools has %d tools, the SDK %d", len(got), len(sdk))
+	if len(got) != len(sdk)+1 {
+		t.Fatalf("defaultTools has %d tools, want SDK %d plus view_image", len(got), len(sdk))
 	}
 	for _, tl := range got {
+		if tl.Name() == "view_image" {
+			if _, confined := tl.(*confinedFileTool); !confined || !tl.IsReadOnly(json.RawMessage(`{}`)) {
+				t.Fatalf("view_image is not a confined read-only tool")
+			}
+			continue
+		}
 		want := sdk[tl.Name()]
 		if want == nil {
 			t.Fatalf("unexpected tool %s", tl.Name())

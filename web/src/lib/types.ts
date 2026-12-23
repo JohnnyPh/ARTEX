@@ -1442,6 +1442,8 @@ export interface MCPServer {
   last_connect_ok?: boolean | null; // outcome of the last connect attempt
   last_connect_err?: string | null; // failure reason when last_connect_ok is false
   tools?: string[]; // mcp_tools_cache (names only, for the count)
+  calls?: number; // actual inner MCP tool invocations (not ExecuteExtraTool wrappers)
+  last_used?: string | null;
 }
 
 export interface MCPTool {
@@ -1463,6 +1465,7 @@ export interface SkillItem {
   calls: number;
   tasks: number; // number of tasks that loaded it (chat sessions excluded)
   usage_agents: string[]; // agent keys that loaded it
+  visible_agents?: number[]; // agents currently granted visibility
   last_used?: string;
 }
 

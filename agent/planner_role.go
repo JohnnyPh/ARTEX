@@ -66,7 +66,7 @@ func (h *plannerRoleHooks) refusal(ctx context.Context, name string, input []byt
 			return fmt.Sprintf("%s%s was not executed: the %d probes a planning round may make at the start of a task are used. Dispatch what is left to find out with add_intent. This says nothing about the target.", plannerRoleRefusal, tool, plannerProbeLimit)
 		}
 		h.probes++
-	case "Read", "LS", "Glob", "Grep":
+	case "Read", "LS", "Glob", "Grep", "view_image":
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.reads >= plannerFileReadLimit {
