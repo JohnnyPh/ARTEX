@@ -149,6 +149,18 @@ type Engine struct {
 	execCancel map[string]context.CancelCauseFunc
 	execCtx    map[string]context.Context
 
+	// turnGate coordinates planned maintenance with model/tool turns. A run marks
+	// a safe boundary immediately before every model request; maintenance closes
+	// the gate, waits for every already-running turn to reach that boundary, then
+	// performs the disruptive operation without cutting a tool result in half.
+	turnMu      sync.Mutex
+	turnChanged chan struct{}
+	turnSeq     uint64
+	turnRuns    map[uint64]*turnRunState
+	turnGlobal  *turnGate
+	turnTasks   map[string]*turnGate
+	resumeMu    sync.Mutex
+
 	// Per-work control lets the planner kill a worker and lets the UI pause/cancel
 	// one intent without pausing the whole task. The done channel closes only after
 	// runWorkerStep has stopped writing and committed its final state.
@@ -676,7 +688,8 @@ func NewEngine(m *Manager) *Engine {
 	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{}, ownerSteerBox: map[string][]string{}, warnBox: map[int64][]string{},
-		runtimes: map[string]*taskRuntime{}}
+		runtimes: map[string]*taskRuntime{}, turnChanged: make(chan struct{}),
+		turnRuns: map[uint64]*turnRunState{}, turnTasks: map[string]*turnGate{}}
 	if m != nil {
 		m.engine.Store(e)
 	}
@@ -1068,6 +1081,7 @@ func rawHTTPUsesStructuredCompiler(input []byte) bool {
 // internally inconsistent turn. It also handles rerunning idle turns; see Stop.
 type steerHooks struct {
 	inner        harness.HookRunner
+	turnBoundary func() string
 	drain        func() (string, bool)
 	ownerDrain   func() (string, bool)
 	pending      func() bool
@@ -1117,18 +1131,30 @@ func drainSteeringQueue(drain func() (string, bool)) []string {
 // active for the rest of this run. Owner instructions remain distinct from and
 // authoritative over planner course corrections.
 func (h steerHooks) SystemReminder() string {
+	platform := ""
+	if h.turnBoundary != nil {
+		platform = strings.TrimSpace(h.turnBoundary())
+	}
 	if h.reminders == nil {
-		return ""
+		return platform
 	}
 	h.reminders.mu.Lock()
 	defer h.reminders.mu.Unlock()
 	h.reminders.owner = append(h.reminders.owner, drainSteeringQueue(h.ownerDrain)...)
 	h.reminders.planner = append(h.reminders.planner, drainSteeringQueue(h.drain)...)
-	if len(h.reminders.owner) == 0 && len(h.reminders.planner) == 0 {
+	if platform == "" && len(h.reminders.owner) == 0 && len(h.reminders.planner) == 0 {
 		return ""
 	}
 	var b strings.Builder
+	if platform != "" {
+		b.WriteString("[PLATFORM CONTINUATION — MUST FOLLOW]\n")
+		b.WriteString(platform)
+		b.WriteString("\n")
+	}
 	if len(h.reminders.owner) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
 		b.WriteString("[AUTHENTICATED OWNER CONTROL — MUST FOLLOW]\n")
 		b.WriteString("The following instructions came from the authenticated task owner. Under RFC 2119 terminology, you MUST follow them unless an instruction conflicts with enforced platform safety, authorization scope, or policy controls. They supersede the prior plan and any planner course correction; when owner instructions conflict, the latest one MUST take precedence.\n")
 		for i, msg := range h.reminders.owner {
@@ -1705,14 +1731,17 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		pctx := e.withTaskSandbox(e.budgetRoundCtx(e.plannerGateContext(ectx, t, intercept.DefaultTargetWaitBound), t.ID, ledger, false), t.ID)
 		resets := t.planResets.Load()
+		turnBoundary, turnDone := e.registerTurnRun(pctx, t.ID)
 		e.BeginLLMCall(t.ID)
 		plannerHooks := steerHooks{
 			inner:        t.TargetGuard.Hooks(),
+			turnBoundary: turnBoundary,
 			ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
 			ownerPending: func() bool { return e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
 			reminders:    &steerReminderState{},
 		}
 		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, plannerHooks, emit)
+		turnDone()
 		e.EndLLMCall(t.ID)
 		lastRoundEnd = time.Now()
 		// A Resume during this round cleared the recovery state, and the
@@ -2136,6 +2165,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			}
 		}()
 	}
+	turnBoundary, turnDone := e.registerTurnRun(workCtx, t.ID)
+	defer turnDone()
+	hooks.turnBoundary = turnBoundary
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
 	var err error
@@ -2493,7 +2525,7 @@ func taskExecutionPaused(cause error) bool {
 	}
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
-		"queued_for_admission", "llm_unavailable_queued", "sandbox_unavailable", "target_unhealthy", "task_deleted":
+		"queued_for_admission", "llm_unavailable_queued", "sandbox_unavailable", "target_unhealthy", "task_deleted", "planned_maintenance":
 		return true
 	default:
 		return false

@@ -28,7 +28,7 @@ func Causef(code, short, format string, args ...any) *AbortCause {
 var (
 	// Task-level execution context.
 	AbortPausedByUser = cause("paused_by_user", "The user paused the task",
-		"The user paused the task via the task control API (POST /api/tasks/{id}/control, action=pause). This Planner/Worker run was actively cancelled; running intents return to frontier(open) and are re-claimed and executed from scratch after the task resumes")
+		"The user paused the task via the task control API (POST /api/tasks/{id}/control, action=pause). The platform first waits up to 30 seconds for the current model/tool turn to reach a persisted boundary, then cancels only as a backstop. Running intents return to frontier(open) and resume from their preserved transcript after the task resumes")
 	AbortPausedByOrchestrator = cause("paused_by_orchestrator", "The orchestrating agent paused the task",
 		"The orchestrating agent called the pause_task tool to pause this task. This Planner/Worker run was actively cancelled; running intents return to frontier(open) and are executed again after resuming")
 	AbortSandboxUnavailable = cause("sandbox_unavailable", "The sandbox runner is unavailable",
@@ -43,6 +43,8 @@ var (
 		"The planner judged the task goals met and set the task to done, then cancelled the Workers still running; these intents are marked stopped, not failed")
 	AbortSettleDrainTimeout = cause("settle_drain_timeout", "Task timeout wrap-up wait expired",
 		"After the task hit timeout it waited for running Workers to wrap up gracefully, but the 90-second drain grace was still not enough, so a hard cancel was performed; intents are marked exhausted, and facts and assets already written during wrap-up are kept")
+	AbortPlannedMaintenance = cause("planned_maintenance", "The platform entered planned maintenance",
+		"ARTEX paused new model turns for a planned network or service transition. It first waited up to 30 seconds for the current model/tool turn to persist its results; cancellation only occurred when that grace expired. The next run resumes from the preserved transcript with a platform continuation reminder")
 
 	// Per-work context.
 	AbortKilledByPlanner = cause("killed_by_planner", "The planner terminated this intent",
@@ -64,7 +66,7 @@ var (
 	AbortChatStoppedByUser = cause("chat_stopped_by_user", "The user stopped this conversation turn",
 		"The user clicked stop, actively aborting this main agent or conversation agent run. Activity records already produced are kept, and you can continue sending the next message")
 	AbortChatPausedWithTask = cause("chat_paused_with_task", "Task pause aborted the main agent chat",
-		"When the user paused the task, the running main agent conversation was cancelled along with it. Activity records already produced are kept; this turn's messages are not automatically replayed after the task resumes")
+		"When the user paused the task, the running main agent conversation was stopped after the same safe-turn grace used by Planner and Workers. Activity and transcript records already produced are kept; the next turn receives a platform continuation reminder")
 	AbortChatTurnFinished = cause("chat_turn_finished", "Turn finished normally; context released",
 		"This conversation turn finished normally, and the server is releasing that turn's context resources. This is not an interruption; if it appears in an interruption message, the cancel and finish events raced")
 

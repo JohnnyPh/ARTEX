@@ -554,14 +554,17 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool,
 	// The final round judges, it does not explore: a gated call never waits here.
 	fctx = e.plannerGateContext(fctx, t, 0)
 	e.BeginLLMCall(t.ID)
+	turnBoundary, turnDone := e.registerTurnRun(fctx, t.ID)
 	triggers := e.filterStaleTransientHints(t.drainTriggers())
 	plannerHooks := steerHooks{
 		inner:        t.TargetGuard.Hooks(),
+		turnBoundary: turnBoundary,
 		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
 		ownerPending: func() bool { return e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
 		reminders:    &steerReminderState{},
 	}
 	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, plannerHooks, emit)
+	turnDone()
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)

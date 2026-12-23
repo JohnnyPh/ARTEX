@@ -3022,5 +3022,17 @@
   "Exact host": "精確主機",
   "Session": "會話",
   "View session logs": "查看會話日誌",
-  "This session is unavailable.": "此會話無法使用。"
+  "This session is unavailable.": "此會話無法使用。",
+  "PPPoE rotated from {old} to {new}": "PPPoE 已從 {old} 切換到 {new}",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "一個或多個代理輪次超過 30 秒安全邊界，現已乾淨恢復。",
+  "PPPoE redial failed: {error}": "PPPoE 重撥失敗：{error}",
+  "Dedicated ARTEX PPPoE": "ARTEX 專用 PPPoE",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "重撥採用 A/B 先連後斷切換：RouterOS 先連線並測試候選線路，再切換 ARTEX 路由。失敗的候選線路絕不會啟用。",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "自動輪換僅在目前工作階段活動時每小時執行。15 分鐘閒置斷線仍具優先權，排程器不會喚醒閒置工作階段。",
+  "Could not load PPPoE redial status": "無法載入 PPPoE 重撥狀態",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "路由器 {router} · 每小時輪換 · 閒置 {minutes} 分鐘斷線",
+  "PPPoE redial is not configured on the ARTEX server": "ARTEX 伺服器尚未設定 PPPoE 重撥",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "專用 RouterOS 金鑰以僅 root 可讀的伺服器密鑰保存。它不會傳送到瀏覽器，也不會掛載到代理 worker 中。",
+  "Redialing safely…": "正在安全重撥…",
+  "Redial ARTEX now": "立即重撥 ARTEX"
 }

@@ -1159,6 +1159,26 @@ export interface Settings {
   noise_profile?: NoiseProfileName;
 }
 
+export interface PPPoERedialStatus {
+  configured: boolean;
+  router: string;
+  username: string;
+  auto_interval_min: number;
+  idle_timeout_min: number;
+  make_before_break: boolean;
+  private_key_storage: "server_secret_file";
+}
+
+export interface PPPoERedialResponse {
+  ok: boolean;
+  forced_after_timeout: boolean;
+  result: {
+    old_ip: string;
+    new_ip: string;
+    active_interface: string;
+  };
+}
+
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
 
 // GET /api/settings/noise: the current profile and its per-host counters (current minute, no reset).

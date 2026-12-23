@@ -293,7 +293,10 @@ func run() int {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, shutdown := shutdownContext(sigCtx)
+	// Keep the server root alive after the signal long enough to finish the
+	// current model/tool turn. The signal itself is observed below; only after
+	// the 30-second safe-boundary drain do we attach AbortShutdown to live runs.
+	ctx, shutdown := shutdownContext(context.Background())
 	defer shutdown(agent.AbortShutdown)
 
 	// Trace export is opt-in through the standard OTEL_* variables; a broken
@@ -365,7 +368,7 @@ func run() int {
 	}()
 
 	// Wait for a stop signal.
-	<-ctx.Done()
+	<-sigCtx.Done()
 
 	slog.Info("shutting down")
 	// Close the listener before draining. Otherwise a request accepted during
@@ -376,6 +379,16 @@ func run() int {
 	cancel()
 	if httpErr != nil {
 		slog.Error("http shutdown failed", "err", httpErr)
+	}
+	quiesceCtx, quiesceCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	quiesce, quiesceErr := srv.PrepareShutdown(quiesceCtx)
+	quiesceCancel()
+	if quiesceErr != nil {
+		slog.Warn("agent safe-turn drain reached its 30-second backstop", "err", quiesceErr)
+	}
+	shutdown(agent.AbortShutdown)
+	if quiesce != nil {
+		quiesce.End("")
 	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	drainErr := srv.Wait(drainCtx)

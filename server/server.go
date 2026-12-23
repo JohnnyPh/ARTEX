@@ -125,6 +125,10 @@ type Server struct {
 
 	readyPG readyCache
 
+	pppoeMu          sync.Mutex
+	pppoeMaintenance *TurnQuiesce
+	pppoeRedialFn    func(context.Context, pppoeRedialConfig, []byte) (pppoeRedialResult, error) // test seam
+
 	llmReloadMu sync.Mutex // serializes configuration reads through global publication
 
 	cfgMu     sync.Mutex
@@ -1214,6 +1218,10 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "PUT /api/settings/ssrf-verification", perm.Authenticated, s.putSSRFVerification)
 	s.handle(mux, "GET /api/settings", perm.Authenticated, s.getSettings)
 	s.handle(mux, "PUT /api/settings", perm.Authenticated, s.putSettings)
+	s.handle(mux, "GET /api/settings/pppoe-redial", perm.Authenticated, s.getPPPoERedial)
+	s.handle(mux, "POST /api/settings/pppoe-redial", perm.Authenticated, s.postPPPoERedial)
+	s.handle(mux, "POST /api/internal/pppoe-redial/begin", perm.Public, s.beginAutomaticPPPoERedial)
+	s.handle(mux, "POST /api/internal/pppoe-redial/complete", perm.Public, s.completeAutomaticPPPoERedial)
 	s.handle(mux, "GET /api/settings/noise", perm.Authenticated, s.noiseStatus) // current noise profile + per-host counters (no reset)
 	// Vulnerability IM push. Channels are "multi-instance + per-instance filter rules" resources, so they get their own group of
 	// REST endpoints instead of being stuffed into the flat /api/settings key-value store.
@@ -5554,13 +5562,16 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
 			s.engine.BeginLLMCall(t.ID)
+			turnBoundary, turnDone := s.engine.registerTurnRun(gctx, t.ID)
 			mainHooks := steerHooks{
 				inner:        t.TargetGuard.Hooks(),
+				turnBoundary: turnBoundary,
 				ownerDrain:   func() (string, bool) { return s.engine.drainOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
 				ownerPending: func() bool { return s.engine.hasOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
 				reminders:    &steerReminderState{},
 			}
 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, mainHooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			turnDone()
 			s.engine.EndLLMCall(t.ID)
 			answer = out
 			if err != nil {
@@ -5590,6 +5601,16 @@ func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 	}
 	s.chatMu.Unlock()
 	return cancel != nil
+}
+
+func (s *Server) cancelAllChats(cause error) {
+	s.chatMu.Lock()
+	for _, cancel := range s.chatCancel {
+		if cancel != nil {
+			cancel(cause)
+		}
+	}
+	s.chatMu.Unlock()
 }
 
 func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {

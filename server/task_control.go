@@ -177,6 +177,18 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
+		// Stop at a model-turn boundary whenever possible: the current model/tool
+		// turn may finish and persist every tool_result, but no next model request
+		// starts. After 30 seconds the ordinary named cancellation below is the
+		// hard backstop. The gate remains installed throughout persistence so a
+		// planner cannot slip a new turn into the transition.
+		quiesceCtx, stopQuiesce := context.WithTimeout(context.Background(), workControlWaitTimeout)
+		quiesce, quiesceErr := s.engine.BeginTaskTurnQuiesce(quiesceCtx, t.ID, "task pause")
+		stopQuiesce()
+		if quiesce == nil {
+			return out, quiesceErr
+		}
+		defer quiesce.End("")
 		cleanupErr := s.engine.pause(t.ID, pauseCause)
 		if cleanupErr != nil {
 			t.localPauseIncomplete = true
@@ -210,6 +222,15 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 		}
 		// The pause is persisted. Cancel the independent chat turn as well.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+		resumeReminder := "The authenticated owner paused and later resumed this task. The previous run stopped at a safe model-turn boundary after completed tool results were persisted. Continue from the last persisted result and do not repeat a completed tool call solely because of the pause."
+		if quiesceErr != nil {
+			resumeReminder = "The authenticated owner paused and later resumed this task. The platform waited 30 seconds for a safe model-turn boundary, then cancelled the still-running call. Inspect the last transcript entry before deciding whether the interrupted call needs to be retried; continue from preserved graph and transcript state without guessing that the tool itself was broken."
+		}
+		count := quiesce.Count(t.ID)
+		if count == 0 {
+			count = 1
+		}
+		s.engine.queueTaskResumeReminder(t.ID, resumeReminder, count)
 		// A new pause starts a fresh idle-paused grace timer.
 		s.clearPausedSandboxSeen(t.ID)
 		out.Paused, out.Status = true, "paused"

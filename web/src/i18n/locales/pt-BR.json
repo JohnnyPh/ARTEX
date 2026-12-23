@@ -3022,5 +3022,17 @@
   "Exact host": "Host exato",
   "Session": "Sessão",
   "View session logs": "Ver registros da sessão",
-  "This session is unavailable.": "Esta sessão não está disponível."
+  "This session is unavailable.": "Esta sessão não está disponível.",
+  "PPPoE rotated from {old} to {new}": "O PPPoE mudou de {old} para {new}",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "Um ou mais turnos de agente excederam o limite seguro de 30 segundos e foram retomados de forma limpa.",
+  "PPPoE redial failed: {error}": "Falha ao rediscar o PPPoE: {error}",
+  "Dedicated ARTEX PPPoE": "PPPoE dedicado do ARTEX",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "A rediscagem usa uma comutação A/B sem interrupção: o RouterOS conecta e testa primeiro o candidato e depois troca a rota do ARTEX. Um candidato com falha nunca é ativado.",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "A rotação automática é executada a cada hora somente enquanto a sessão atual estiver ativa. O encerramento após 15 minutos ocioso continua prioritário e nunca é reativado pelo agendador.",
+  "Could not load PPPoE redial status": "Não foi possível carregar o status de rediscagem PPPoE",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "Roteador {router} · rotação por hora · ociosidade de {minutes} minutos",
+  "PPPoE redial is not configured on the ARTEX server": "A rediscagem PPPoE não está configurada no servidor ARTEX",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "A chave RouterOS dedicada é armazenada como segredo do servidor legível apenas por root. Ela nunca é enviada ao navegador nem montada nos workers de agentes.",
+  "Redialing safely…": "Rediscando com segurança…",
+  "Redial ARTEX now": "Rediscar o ARTEX agora"
 }

@@ -3022,5 +3022,17 @@
   "Exact host": "Host persis",
   "Session": "Sesi",
   "View session logs": "Lihat log sesi",
-  "This session is unavailable.": "Sesi ini tidak tersedia."
+  "This session is unavailable.": "Sesi ini tidak tersedia.",
+  "PPPoE rotated from {old} to {new}": "PPPoE beralih dari {old} ke {new}",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "Satu atau beberapa putaran agen melewati batas aman 30 detik dan dilanjutkan dengan bersih.",
+  "PPPoE redial failed: {error}": "Panggilan ulang PPPoE gagal: {error}",
+  "Dedicated ARTEX PPPoE": "PPPoE khusus ARTEX",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "Panggilan ulang memakai peralihan A/B make-before-break: RouterOS menghubungkan dan menguji kandidat lebih dahulu, lalu mengganti rute ARTEX. Kandidat yang gagal tidak pernah diaktifkan.",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "Rotasi otomatis berjalan setiap jam hanya saat sesi aktif. Pemutusan setelah 15 menit menganggur tetap berlaku dan tidak pernah dibangunkan oleh penjadwal.",
+  "Could not load PPPoE redial status": "Tidak dapat memuat status panggilan ulang PPPoE",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "Router {router} · rotasi tiap jam · batas menganggur {minutes} menit",
+  "PPPoE redial is not configured on the ARTEX server": "Panggilan ulang PPPoE belum dikonfigurasi di server ARTEX",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Kunci RouterOS khusus disimpan sebagai secret server yang hanya dapat dibaca root. Kunci tidak pernah dikirim ke browser atau dipasang ke worker agen.",
+  "Redialing safely…": "Memanggil ulang dengan aman…",
+  "Redial ARTEX now": "Panggil ulang ARTEX sekarang"
 }

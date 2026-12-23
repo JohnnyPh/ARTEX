@@ -3022,5 +3022,17 @@
   "Exact host": "Tam ana bilgisayar",
   "Session": "Oturum",
   "View session logs": "Oturum günlüklerini görüntüle",
-  "This session is unavailable.": "Bu oturum kullanılamıyor."
+  "This session is unavailable.": "Bu oturum kullanılamıyor.",
+  "PPPoE rotated from {old} to {new}": "PPPoE {old} adresinden {new} adresine geçti",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "Bir veya daha fazla ajan turu 30 saniyelik güvenli sınırı aştı ve temiz biçimde sürdürüldü.",
+  "PPPoE redial failed: {error}": "PPPoE yeniden araması başarısız: {error}",
+  "Dedicated ARTEX PPPoE": "ARTEX’e özel PPPoE",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "Yeniden arama A/B kesintisiz geçiş kullanır: RouterOS önce adayı bağlayıp test eder, sonra ARTEX rotasını değiştirir. Başarısız bir aday hiçbir zaman etkinleştirilmez.",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "Otomatik değişim yalnızca mevcut oturum etkinken saatlik çalışır. 15 dakikalık boşta kapatma önceliğini korur ve zamanlayıcı tarafından uyandırılmaz.",
+  "Could not load PPPoE redial status": "PPPoE yeniden arama durumu yüklenemedi",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "Yönlendirici {router} · saatlik değişim · {minutes} dakika boşta kalma",
+  "PPPoE redial is not configured on the ARTEX server": "PPPoE yeniden arama ARTEX sunucusunda yapılandırılmamış",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Özel RouterOS anahtarı yalnızca root tarafından okunabilen bir sunucu sırrı olarak saklanır. Tarayıcıya gönderilmez ve ajan worker'larına bağlanmaz.",
+  "Redialing safely…": "Güvenli biçimde yeniden aranıyor…",
+  "Redial ARTEX now": "ARTEX’i şimdi yeniden ara"
 }

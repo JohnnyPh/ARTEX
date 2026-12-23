@@ -3022,5 +3022,17 @@
   "Exact host": "Hôte exact",
   "Session": "Session",
   "View session logs": "Voir les journaux de session",
-  "This session is unavailable.": "Cette session n'est pas disponible."
+  "This session is unavailable.": "Cette session n’est pas disponible.",
+  "PPPoE rotated from {old} to {new}": "PPPoE est passé de {old} à {new}",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "Un ou plusieurs tours d’agent ont dépassé la limite sûre de 30 secondes et ont repris proprement.",
+  "PPPoE redial failed: {error}": "Échec de la reconnexion PPPoE : {error}",
+  "Dedicated ARTEX PPPoE": "PPPoE dédié à ARTEX",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "La reconnexion utilise une bascule A/B sans coupure : RouterOS connecte et teste d’abord le candidat, puis change la route ARTEX. Un candidat en échec n’est jamais activé.",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "La rotation automatique s’exécute chaque heure uniquement lorsque la session actuelle est active. L’arrêt après 15 minutes d’inactivité reste prioritaire et n’est jamais réveillé par le planificateur.",
+  "Could not load PPPoE redial status": "Impossible de charger l’état de reconnexion PPPoE",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "Routeur {router} · rotation horaire · inactivité {minutes} minutes",
+  "PPPoE redial is not configured on the ARTEX server": "La reconnexion PPPoE n’est pas configurée sur le serveur ARTEX",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "La clé RouterOS dédiée est stockée comme secret serveur lisible uniquement par root. Elle n’est jamais envoyée au navigateur ni montée dans les workers des agents.",
+  "Redialing safely…": "Reconnexion sécurisée…",
+  "Redial ARTEX now": "Reconnecter ARTEX maintenant"
 }

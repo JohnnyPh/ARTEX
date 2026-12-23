@@ -88,6 +88,8 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PPPoERedialResponse,
+  PPPoERedialStatus,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -1262,6 +1264,8 @@ export const api = {
   setSSRFVerification: (url: string) => put<{ url: string }>(`/settings/ssrf-verification`, { url }),
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  pppoeRedialStatus: () => get<PPPoERedialStatus>(`/settings/pppoe-redial`),
+  redialPPPoE: () => post<PPPoERedialResponse>(`/settings/pppoe-redial`, {}),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {

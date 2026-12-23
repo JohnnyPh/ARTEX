@@ -3022,5 +3022,17 @@
   "Exact host": "Máy chủ chính xác",
   "Session": "Phiên",
   "View session logs": "Xem nhật ký phiên",
-  "This session is unavailable.": "Phiên này không khả dụng."
+  "This session is unavailable.": "Phiên này không khả dụng.",
+  "PPPoE rotated from {old} to {new}": "PPPoE đã chuyển từ {old} sang {new}",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "Một hoặc nhiều lượt agent đã vượt ranh giới an toàn 30 giây và được tiếp tục với ngữ cảnh sạch.",
+  "PPPoE redial failed: {error}": "Quay số lại PPPoE thất bại: {error}",
+  "Dedicated ARTEX PPPoE": "PPPoE riêng cho ARTEX",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "Quay số lại dùng chuyển đổi A/B kết nối-trước-ngắt-sau: RouterOS kết nối và kiểm tra đường dự phòng trước rồi mới đổi route ARTEX. Đường dự phòng lỗi sẽ không bao giờ được đưa vào sử dụng.",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "Tự động đổi IP chạy mỗi giờ chỉ khi phiên hiện tại còn hoạt động. Cơ chế ngắt sau 15 phút không dùng vẫn được ưu tiên và lịch chạy sẽ không đánh thức phiên đã nghỉ.",
+  "Could not load PPPoE redial status": "Không thể tải trạng thái quay số lại PPPoE",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "Router {router} · đổi mỗi giờ · ngắt khi rảnh {minutes} phút",
+  "PPPoE redial is not configured on the ARTEX server": "Quay số lại PPPoE chưa được cấu hình trên máy chủ ARTEX",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Khóa RouterOS chuyên dụng được lưu dưới dạng secret máy chủ chỉ root được đọc. Khóa không bao giờ được gửi tới trình duyệt hoặc mount vào worker của agent.",
+  "Redialing safely…": "Đang quay số lại an toàn…",
+  "Redial ARTEX now": "Quay số lại ARTEX ngay"
 }
