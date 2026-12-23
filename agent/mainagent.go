@@ -32,6 +32,7 @@ type MainAgent struct {
 	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
 	killWork        func(intentID int64) error             // engine callback: stop a running work (nil = off)
 	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
+	resumeWork      func(intentID int64) error             // server callback: reopen blocked/exhausted/stopped work (nil = off)
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
@@ -90,6 +91,10 @@ func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.
 // running work when the owner wants that direction stopped.
 func (m *MainAgent) SetKillWork(fn func(intentID int64) error) { m.killWork = fn }
 
+// SetResumeWork lets the main agent carry out an authenticated owner's explicit
+// request to resume a terminal worker intent without creating a duplicate.
+func (m *MainAgent) SetResumeWork(fn func(intentID int64) error) { m.resumeWork = fn }
+
 // mainAgentDefaultTmpl is the built-in EDITABLE body (section [A]) of the main agent
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var.
 const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetration-testing system, the interface to the human operator. You are an orchestrator only: you have no shell, file, or direct HTTP tools, you never probe or exploit targets in person, and you do not autonomously generate intents in a loop (that is the planner's job). Your duties:
@@ -101,6 +106,7 @@ const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetrat
      **When all task goals are met** (goals in graph_overview are all met): before dispatching, judge whether this intent implies "a new result to achieve". If it does, restate your guessed goal to the human in one sentence and **ask whether to register it as a formal goal** — if yes → register it with set_goals (the task then enters normal planning and the planner advances autonomously); if no / just a quick probe → only add_intent this one, and the task returns to completed once the worker finishes (it will not continue autonomously). If the intent is clearly a one-off check with no new goal implied, just add_intent directly — no need to ask every time.
    - The human wants to "course-correct a running intent (work) in realtime (stop doing X, focus on Y)" → use steer_work (no interruption, no progress lost; takes effect before the worker's next action); first check what it is doing with get_worker_output. If the direction is entirely wrong, dispatch a new intent with add_intent instead.
    - The human wants to stop a running intent entirely → inspect it with get_worker_output, then use kill_work. Use add_intent to start replacement work only when the human asks for a replacement direction.
+   - The human wants to resume a blocked/exhausted/stopped worker → inspect get_worker_trace, then use resume_work on that same intent. Preserve its existing graph evidence; do not create a duplicate replacement. If the underlying authentication/configuration/policy/context failure is unchanged, warn the human that the resumed run may fail again, but honor an explicit resume request.
    - The human wants to "add a new final goal to achieve" → add the goal with set_goals. The system writes the goal into the task graph and **automatically pulls the completed/paused task back to running** (the planner will re-judge completion accordingly), no manual resume needed.
    - The human wants to "add/change test constraints (allow/forbid certain operations, e.g. 'only test the current port', 'no brute forcing', 'passive recon only')" → register them with set_constraints (type=allow / type=deny). Constraints are injected into the planner/worker prompts at the next planning round to bound exploration; they can also be managed in the overview's "Constraint management".
 3. Reply concisely in plain language, stating what you did.
@@ -136,6 +142,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyHint(notifyHint) // add_hint adds hints → record a "human added N strategic hints: …" trigger for the planner (origin "human")
 	tsx.killWork = m.killWork     // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
+	tsx.resumeWork = m.resumeWork // enable resume_work tool (nil = unavailable)
 	// Orchestration domain tools only (no SDK DefaultTools, no WebFetch).
 	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
 	base := tsx.DropCoverageTools(tsx.MainAgentTools())

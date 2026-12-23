@@ -649,6 +649,23 @@ export function SessionsTab({
     [controllingIntent, patchIntentState, taskId],
   );
 
+  const rerunWorker = React.useCallback(
+    async (session: Session) => {
+      if (!session.intent_id || session.inherited || session.synthetic || controllingIntent) return;
+      dispatch({ type: "workerControlChanged", patch: { controllingIntent: session.intent_id } });
+      try {
+        await api.rerunIntent(taskId, session.intent_id);
+        patchIntentState(session.intent_id, "open");
+        toast.success(t("Worker #{id} resumed, waiting to be re-claimed", { id: session.intent_id }));
+      } catch (error) {
+        toast.error(t("Worker operation failed: {error}", { error: (error as Error).message }));
+      } finally {
+        dispatch({ type: "workerControlFinished" });
+      }
+    },
+    [controllingIntent, patchIntentState, taskId],
+  );
+
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
   const esRef = React.useRef<ReturnType<typeof openSSE> | null>(null);
@@ -1547,6 +1564,8 @@ export function SessionsTab({
   const activeResolution = resolutionForSession(active);
   const activeAssets =
     active.role === "worker" && active.intent_id ? intentAssetsByID.get(active.intent_id) : undefined;
+  const activeWorkerRerunnable =
+    active.role === "worker" && ["blocked", "exhausted", "stopped"].includes(active.status);
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -2033,7 +2052,7 @@ export function SessionsTab({
               (active.role === "worker" &&
                 !active.inherited &&
                 !active.synthetic &&
-                (active.status === "running" || active.status === "paused")) ? (
+                (active.status === "running" || active.status === "paused" || activeWorkerRerunnable)) ? (
               <div className="border-t p-3">
                 <InputGroup className="min-h-9 has-disabled:opacity-100">
                   <MentionTextarea
@@ -2058,7 +2077,7 @@ export function SessionsTab({
                       event.preventDefault();
                       sendWorkerChat();
                     }}
-                    disabled={workerMessageSending}
+                    disabled={workerMessageSending || activeWorkerRerunnable}
                     aria-invalid={workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS}
                     className="max-h-36 min-h-9 overflow-y-auto"
                   />
@@ -2103,9 +2122,26 @@ export function SessionsTab({
                           {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
                         </InputGroupButton>
                       </>
+                    ) : activeWorkerRerunnable ? (
+                      <InputGroupButton
+                        className="ms-auto"
+                        size="xs"
+                        variant="default"
+                        onClick={() => void rerunWorker(active)}
+                        disabled={controllingIntent === active.intent_id}
+                        title={t("Re-run")}
+                        aria-label={t("Re-run")}
+                      >
+                        {controllingIntent === active.intent_id ? (
+                          <Loader2Icon className="animate-spin" />
+                        ) : (
+                          <RotateCwIcon />
+                        )}
+                        {t("Re-run")}
+                      </InputGroupButton>
                     ) : (
                       <>
-                        {active.role === "worker" && (
+                        {active.role === "worker" && active.status === "running" && (
                           <InputGroupButton
                             className="ms-auto"
                             size="icon-xs"
