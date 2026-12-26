@@ -5958,7 +5958,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	mainSeg := 0
 	if turn.Seg != nil && *turn.Seg >= 0 {
 		mainSeg = *turn.Seg
-	} else {
+	} else if t.Store != nil {
 		mainSeg, _ = t.Store.CurrentMainSeg()
 	}
 	unlock, err := s.lockChatAdmission(t, heavyChat)
