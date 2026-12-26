@@ -953,50 +953,60 @@ type MCPServer struct {
 // the discovered MCP tool name, not the ExecuteExtraTool wrapper, so this also
 // works for deferred skill-gated calls.
 func (d *DB) MCPUsageCounts() (map[int64]int, map[int64]*time.Time, error) {
-	rows, err := d.Query(`
+	type usageResult struct {
+		counts map[int64]int
+		last   map[int64]*time.Time
+	}
+	result, err := readArchiveDashboard(d, func(tx *sql.Tx) (usageResult, error) {
+		rows, err := tx.Query(`
 SELECT c.server_id, c.tool_name, COUNT(u.id), MAX(u.ts)
 FROM mcp_tools_cache c
 LEFT JOIN tool_usage u ON u.tool_key=c.tool_name
 GROUP BY c.server_id,c.tool_name`)
+		if err != nil {
+			return usageResult{}, err
+		}
+		defer rows.Close()
+		counts := map[int64]int{}
+		last := map[int64]*time.Time{}
+		serverByTool := map[string]int64{}
+		for rows.Next() {
+			var id int64
+			var tool string
+			var count int
+			var used sql.NullTime
+			if err := rows.Scan(&id, &tool, &count, &used); err != nil {
+				return usageResult{}, err
+			}
+			serverByTool[tool] = id
+			counts[id] += count
+			if used.Valid {
+				if current := last[id]; current == nil || used.Time.After(*current) {
+					t := used.Time
+					last[id] = &t
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return usageResult{}, err
+		}
+		archived, err := archivedTaskAggregates(tx)
+		if err != nil {
+			return usageResult{}, err
+		}
+		for _, aggregate := range archived {
+			for tool, calls := range aggregate.Tools {
+				if serverID, ok := serverByTool[tool]; ok {
+					counts[serverID] += calls
+				}
+			}
+		}
+		return usageResult{counts: counts, last: last}, nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
-	counts := map[int64]int{}
-	last := map[int64]*time.Time{}
-	serverByTool := map[string]int64{}
-	for rows.Next() {
-		var id int64
-		var tool string
-		var count int
-		var used sql.NullTime
-		if err := rows.Scan(&id, &tool, &count, &used); err != nil {
-			return nil, nil, err
-		}
-		serverByTool[tool] = id
-		counts[id] += count
-		if used.Valid {
-			if current := last[id]; current == nil || used.Time.After(*current) {
-				t := used.Time
-				last[id] = &t
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, aggregate := range archived {
-		for tool, calls := range aggregate.Tools {
-			if serverID, ok := serverByTool[tool]; ok {
-				counts[serverID] += calls
-			}
-		}
-	}
-	return counts, last, nil
+	return result.counts, result.last, nil
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {

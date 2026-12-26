@@ -63,7 +63,7 @@ func runConfinedViewImage(w *workRoot, input json.RawMessage, _ *actool.ToolCont
 	}
 	rel, err := imageFileRel(w, in.FilePath)
 	if err != nil {
-		return w.refuse(in.FilePath), nil
+		return refuseOutsidePath(), nil
 	}
 	fi, err := w.Stat(rel)
 	if err != nil {
