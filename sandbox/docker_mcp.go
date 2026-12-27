@@ -108,10 +108,15 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 		capReq.token = req.Capture.Token
 		capReq.caPEM = req.Capture.CACertPEM
 	}
-	var admitted taskAdmission
-	tc, err = b.ensureTaskStateCaptureAdmitted(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capReq, req.WorkerMemoryProfile, &admitted)
+	tc, admitted, unlock, err := b.lockTaskTopology(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capReq, req.WorkerMemoryProfile)
 	if err != nil {
 		return out, err
+	}
+	defer unlock()
+	if capture && b.cfg.CaptureUpstream != "" {
+		if err := b.writeCaptureCA(taskID, req.Capture.CACertPEM); err != nil {
+			return out, fmt.Errorf("write capture CA: %w", err)
+		}
 	}
 	// The rules are the proxy's; the bridge in the MCP container has no use
 	// for them.

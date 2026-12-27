@@ -367,7 +367,8 @@ func TestReclaimSkipsNetworkBetweenCreateAndAttach(t *testing.T) {
 func waitsForTaskLock() bool {
 	buf := make([]byte, 1<<20)
 	for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-		if strings.Contains(g, "sync.(*Mutex).Lock") && strings.Contains(g, "ensureTaskStateCapture") {
+		if strings.Contains(g, "sync.(*Mutex).Lock") &&
+			(strings.Contains(g, "ensureTaskStateCapture") || strings.Contains(g, "taskTopologyNeedsRefresh")) {
 			return true
 		}
 	}

@@ -192,6 +192,11 @@ type taskContainers struct {
 	// admission check and its start request returning. Lock order: admitMu,
 	// then cleanupMu, then proxyMu.
 	admitMu sync.RWMutex
+	// execGate lets ordinary commands and task MCP calls run concurrently while
+	// making a scope or capture topology refresh wait until all in-flight users
+	// have released the shared proxy and worker topology. Lock order: execGate,
+	// then admitMu, cleanupMu and proxyMu.
+	execGate sync.RWMutex
 	// proxyMu guards the proxy's addresses and start time, which Exec reads once
 	// a command has finished: cleanupMu can be held across Docker requests
 	// without a deadline. Lock order: cleanupMu, then proxyMu.
@@ -1958,28 +1963,7 @@ func (tc *taskContainers) admissionSnapshot() taskAdmission {
 	}
 }
 
-// ensureTaskCapture is ensureTask that also sets the task's capture state;
-// nil keeps the state of the last request that set it.
-func (b *DockerBackend) ensureTaskCapture(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (*taskContainers, error) {
-	tc, _, err := b.ensureTaskCaptureAdmitted(ctx, taskID, scopeDomains, scopeCIDRs, denyRules, capture)
-	return tc, err
-}
-
-// ensureTaskCaptureAdmitted is ensureTaskCapture that also returns the
-// admission snapshot Exec rechecks before launching its command.
-func (b *DockerBackend) ensureTaskCaptureAdmitted(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (*taskContainers, taskAdmission, error) {
-	return b.ensureTaskCaptureAdmittedProfile(ctx, taskID, scopeDomains, scopeCIDRs, denyRules, capture, WorkerMemoryProfileStandard)
-}
-
-func (b *DockerBackend) ensureTaskCaptureAdmittedProfile(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest, profile WorkerMemoryProfile) (*taskContainers, taskAdmission, error) {
-	tc, epoch, err := b.taskForSetup(taskID)
-	if err != nil {
-		return nil, taskAdmission{}, err
-	}
-	var admitted taskAdmission
-	admittedTC, err := b.ensureTaskStateCaptureAdmitted(ctx, tc, scopeDomains, scopeCIDRs, denyRules, &epoch, capture, profile, &admitted)
-	return admittedTC, admitted, err
-}
+var errTaskTopologyRefresh = errors.New("task container topology requires reconciliation")
 
 // Pin the epoch before waiting for cleanupMu. A request already waiting when
 // Kill takes that lock must not inherit the new epoch. A request arriving
@@ -1996,6 +1980,99 @@ func (b *DockerBackend) taskForSetup(taskID string) (*taskContainers, uint64, er
 		return nil, 0, fmt.Errorf("%w: task %s is stopping", ErrNotFound, taskID)
 	}
 	return tc, tc.mcpEpoch, nil
+}
+
+func (b *DockerBackend) desiredTaskTopology(tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (bool, string, string) {
+	captureOn, captureToken := tc.capture, tc.captureToken
+	if capture != nil {
+		captureOn = capture.on && b.cfg.CaptureUpstream != ""
+		captureToken = capture.token
+	}
+	sh := scopeFingerprint(scopeDomains, scopeCIDRs, denyRules)
+	if captureOn {
+		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + captureToken
+	}
+	return captureOn, captureToken, sh
+}
+
+func (b *DockerBackend) taskTopologyNeedsRefresh(tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) bool {
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	captureOn, _, sh := b.desiredTaskTopology(tc, scopeDomains, scopeCIDRs, denyRules, capture)
+	extraHostsHash := extraHostsFingerprint(b.cfg.TaskExtraHosts)
+	return tc.scopeHash != sh || tc.proxyExtraHosts != extraHostsHash ||
+		tc.proxyID == "" || tc.workerID == "" ||
+		(captureOn && !tc.workerCapture) ||
+		(tc.workerModeKnown && tc.workerLandlock != b.LandlockMode()) ||
+		tc.workerRecovered || tc.workerExtraHosts != extraHostsHash
+}
+
+// lockTaskTopology keeps a task's shared worker/proxy topology stable for one
+// command or MCP call. Healthy same-policy users share the read lock; only a
+// topology repair or policy refresh takes the exclusive lock. The admission
+// snapshot is taken under the same lifecycle hold as the final topology state.
+func (b *DockerBackend) lockTaskTopology(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, profile WorkerMemoryProfile) (*taskContainers, taskAdmission, func(), error) {
+	exclusive := b.taskTopologyNeedsRefresh(tc, scopeDomains, scopeCIDRs, denyRules, capture)
+	if exclusive {
+		tc.execGate.Lock()
+	} else {
+		tc.execGate.RLock()
+	}
+	unlock := func() {
+		if exclusive {
+			tc.execGate.Unlock()
+		} else {
+			tc.execGate.RUnlock()
+		}
+	}
+
+	var admitted taskAdmission
+	ready, err := b.ensureTaskStateCaptureMode(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, capture, profile, &admitted, exclusive)
+	if errors.Is(err, errTaskTopologyRefresh) && !exclusive {
+		unlock()
+		exclusive = true
+		tc.execGate.Lock()
+		ready, err = b.ensureTaskStateCaptureMode(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, capture, profile, &admitted, true)
+	}
+	if err != nil {
+		unlock()
+		return nil, taskAdmission{}, nil, err
+	}
+	return ready, admitted, unlock, nil
+}
+
+// ensureTaskCapture is ensureTask that also sets the task's capture state;
+// nil keeps the state of the last request that set it.
+func (b *DockerBackend) ensureTaskCapture(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (*taskContainers, error) {
+	tc, epoch, err := b.taskForSetup(taskID)
+	if err != nil {
+		return nil, err
+	}
+	ready, _, unlock, err := b.lockTaskTopology(ctx, tc, scopeDomains, scopeCIDRs, denyRules, &epoch, capture, WorkerMemoryProfileStandard)
+	if err != nil {
+		return nil, err
+	}
+	unlock()
+	return ready, nil
+}
+
+// ensureTaskCaptureAdmitted is ensureTaskCapture that also returns the
+// admission snapshot Exec rechecks before launching its command.
+func (b *DockerBackend) ensureTaskCaptureAdmitted(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (*taskContainers, taskAdmission, error) {
+	return b.ensureTaskCaptureAdmittedProfile(ctx, taskID, scopeDomains, scopeCIDRs, denyRules, capture, WorkerMemoryProfileStandard)
+}
+
+func (b *DockerBackend) ensureTaskCaptureAdmittedProfile(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest, profile WorkerMemoryProfile) (*taskContainers, taskAdmission, error) {
+	tc, epoch, err := b.taskForSetup(taskID)
+	if err != nil {
+		return nil, taskAdmission{}, err
+	}
+	ready, admitted, unlock, err := b.lockTaskTopology(ctx, tc, scopeDomains, scopeCIDRs, denyRules, &epoch, capture, profile)
+	if err != nil {
+		return nil, taskAdmission{}, err
+	}
+	unlock()
+	return ready, admitted, nil
 }
 
 // MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
@@ -2065,6 +2142,10 @@ func workerKVMSpec(gid int) (devices []map[string]string, groups []string) {
 // the final state before that hold is released, so no Kill can slip between
 // admission and the snapshot: a later Kill bumps the epoch past it.
 func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, profile WorkerMemoryProfile, admitted *taskAdmission) (*taskContainers, error) {
+	return b.ensureTaskStateCaptureMode(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, capture, profile, admitted, true)
+}
+
+func (b *DockerBackend) ensureTaskStateCaptureMode(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, profile WorkerMemoryProfile, admitted *taskAdmission, allowReconcile bool) (*taskContainers, error) {
 	normalized, err := b.validateWorkerMemoryProfile(profile)
 	if err != nil {
 		return nil, err
@@ -2115,17 +2196,22 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 	tc.netName = netName
 	proxyName := ProxyName(taskID)
 	workerName := "artex-worker-" + taskID
-	if capture != nil {
-		tc.capture = capture.on && b.cfg.CaptureUpstream != ""
-		tc.captureToken = capture.token
-	}
+	captureOn, captureToken, sh := b.desiredTaskTopology(tc, scopeDomains, scopeCIDRs, denyRules, capture)
 	// Capture off keeps the fingerprint of before, so the proxy of a task
 	// that never turns capture on is not recreated. A new capture token (the
 	// panel restarted) recreates a chained proxy, which holds the old one.
-	sh := scopeFingerprint(scopeDomains, scopeCIDRs, denyRules)
 	extraHostsHash := extraHostsFingerprint(b.cfg.TaskExtraHosts)
-	if tc.capture {
-		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
+	needsReconcile := tc.scopeHash != sh || tc.proxyExtraHosts != extraHostsHash ||
+		tc.proxyID == "" || tc.workerID == "" ||
+		(captureOn && !tc.workerCapture) ||
+		(tc.workerModeKnown && tc.workerLandlock != b.LandlockMode()) ||
+		tc.workerRecovered || tc.workerExtraHosts != extraHostsHash
+	if needsReconcile && !allowReconcile {
+		return nil, errTaskTopologyRefresh
+	}
+	if capture != nil {
+		tc.capture = captureOn
+		tc.captureToken = captureToken
 	}
 	// A worker without the capture CA mount (created before the runner had a
 	// capture upstream) cannot trust the recording CA: replace it.
@@ -2176,8 +2262,14 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 			}
 		}
 		if !proxyOK && tc.proxyID != "" && !proxyCanReuse {
+			if !allowReconcile {
+				return nil, errTaskTopologyRefresh
+			}
 			// Fall through to proxy reconciliation below.
 		} else if !proxyOK && tc.proxyID != "" {
+			if !allowReconcile {
+				return nil, errTaskTopologyRefresh
+			}
 			tc.retireProxyAddr()
 			b.removeContainer(ctx, tc.proxyID)
 			tc.proxyID = ""
@@ -2187,13 +2279,22 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 			tc.proxyHasCaptureNever = false
 		}
 		if proxyOK {
-			if err := b.ensureWorkerStarted(ctx, tc); err != nil {
-				return nil, err
+			if !allowReconcile {
+				if err := b.startContainer(ctx, tc.workerID); err != nil {
+					return nil, errTaskTopologyRefresh
+				}
+			} else {
+				if err := b.ensureWorkerStarted(ctx, tc); err != nil {
+					return nil, err
+				}
 			}
 			if tc.workerID != "" {
 				return snapshot()
 			}
 		}
+	}
+	if !allowReconcile {
+		return nil, errTaskTopologyRefresh
 	}
 
 	if err := b.ensureProxyLocked(ctx, tc, scopeDomains, scopeCIDRs, denyRules, sh, extraHostsHash, tc.panelDial); err != nil {
@@ -2695,12 +2796,22 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	// that takes cleanupMu next bumps the epoch past the snapshot, so the
 	// rechecks below fence this launch instead of comparing post-Kill
 	// state with itself.
-	tc, admitted, err := b.ensureTaskCaptureAdmittedProfile(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, state, req.WorkerMemoryProfile)
+	tc, epoch, err := b.taskForSetup(taskID)
 	if err != nil {
 		return ExecResponse{}, err
 	}
+	tc, admitted, unlock, err := b.lockTaskTopology(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, state, req.WorkerMemoryProfile)
+	if err != nil {
+		return ExecResponse{}, err
+	}
+	defer unlock()
+	if chained {
+		if err := b.writeCaptureCA(taskID, req.Capture.CACertPEM); err != nil {
+			return ExecResponse{}, fmt.Errorf("write capture CA: %w", err)
+		}
+	}
 	workerID := admitted.workerID
-	epoch := admitted.epoch
+	epoch = admitted.epoch
 	callToken := ""
 	if req.Capture != nil {
 		callToken = req.Capture.CallToken
