@@ -277,9 +277,10 @@ func TestDockerBackendRefreshesProxyAddrAfterRestart(t *testing.T) {
 	exec("restarted, clock stepped back", "172.29.0.6", 4, restarted+3)
 }
 
-// A command reports the proxy address current when it finishes: another exec
-// that recreated the proxy meanwhile must not be overwritten by the retired one.
-func TestDockerBackendExecReportsProxyAddrAtCompletion(t *testing.T) {
+// A scope refresh waits for the command using the current proxy. The first
+// command therefore reports the proxy it actually used, and the queued command
+// reports the replacement after the first one releases the topology gate.
+func TestDockerBackendExecReportsStableProxyAddrAcrossRefresh(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
@@ -290,6 +291,7 @@ func TestDockerBackendExecReportsProxyAddrAtCompletion(t *testing.T) {
 	nested := false
 	var nestedResp ExecResponse
 	var nestedErr error
+	nestedDone := make(chan struct{})
 
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
@@ -331,12 +333,15 @@ func TestDockerBackendExecReportsProxyAddrAtCompletion(t *testing.T) {
 			nested = true
 			mu.Unlock()
 			if first {
-				// While the first command runs, a second exec with a new scope
-				// recreates the proxy at another address.
-				resp, err := b.Exec(ctx, "8", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, ScopeDomains: []string{"xxx.com"}})
-				mu.Lock()
-				nestedResp, nestedErr = resp, err
-				mu.Unlock()
+				// While the first command runs, queue a second exec with a new
+				// scope. It must not replace the proxy until this handler returns.
+				go func() {
+					resp, err := b.Exec(ctx, "8", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, ScopeDomains: []string{"xxx.com"}})
+					mu.Lock()
+					nestedResp, nestedErr = resp, err
+					mu.Unlock()
+					close(nestedDone)
+				}()
 			}
 			w.WriteHeader(http.StatusOK)
 		case "GET /exec/exec-1/json":
@@ -355,27 +360,32 @@ func TestDockerBackendExecReportsProxyAddrAtCompletion(t *testing.T) {
 	t.Cleanup(transport.CloseIdleConnections)
 
 	resp, err := b.Exec(ctx, "8", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000})
+	select {
+	case <-nestedDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scope refresh did not finish after the first command released the proxy")
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if err != nil || nestedErr != nil {
 		t.Fatalf("Exec: %v, nested Exec: %v", err, nestedErr)
 	}
-	want := []string{"artex-egress-8", "172.29.0.2"}
-	wantRevision := time.Date(2026, 12, 21, 10, 0, 2, 0, time.UTC).UnixNano()
-	if !slices.Equal(nestedResp.ProxyHosts, want) || nestedResp.ProxyRevision != wantRevision {
-		t.Fatalf("nested ProxyHosts = %q revision %d, want %q revision %d", nestedResp.ProxyHosts, nestedResp.ProxyRevision, want, wantRevision)
+	wantNested := []string{"artex-egress-8", "172.29.0.2"}
+	wantNestedRevision := time.Date(2026, 12, 21, 10, 0, 2, 0, time.UTC).UnixNano()
+	if !slices.Equal(nestedResp.ProxyHosts, wantNested) || nestedResp.ProxyRevision != wantNestedRevision {
+		t.Fatalf("nested ProxyHosts = %q revision %d, want %q revision %d", nestedResp.ProxyHosts, nestedResp.ProxyRevision, wantNested, wantNestedRevision)
 	}
-	if !slices.Equal(resp.ProxyHosts, want) || resp.ProxyRevision != wantRevision {
-		t.Fatalf("command that started before the restart: ProxyHosts = %q revision %d, want %q revision %d", resp.ProxyHosts, resp.ProxyRevision, want, wantRevision)
+	wantFirst := []string{"artex-egress-8", "172.29.0.1"}
+	wantFirstRevision := time.Date(2026, 12, 21, 10, 0, 1, 0, time.UTC).UnixNano()
+	if !slices.Equal(resp.ProxyHosts, wantFirst) || resp.ProxyRevision != wantFirstRevision {
+		t.Fatalf("command using the original proxy: ProxyHosts = %q revision %d, want %q revision %d", resp.ProxyHosts, resp.ProxyRevision, wantFirst, wantFirstRevision)
 	}
 }
 
-// A finished command reports the proxy address without waiting for another
-// exec's lifecycle request: Docker calls have no deadline of their own, and that
-// wait would not be bounded by the command's timeout_ms. A command that finishes
-// while the proxy is being replaced reports only its name, with a revision
-// above the retired address's, so a late report of that address is dropped.
-func TestDockerBackendExecReportsProxyAddrWhileLifecycleStalls(t *testing.T) {
+// A finished command does not wait for a queued topology refresh's Docker
+// request. The refresh starts only after the in-flight command releases its
+// proxy, so a stalled replacement cannot delay that command's result.
+func TestDockerBackendExecFinishesBeforeQueuedRefreshStalls(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
@@ -437,16 +447,12 @@ func TestDockerBackendExecReportsProxyAddrWhileLifecycleStalls(t *testing.T) {
 			started = true
 			mu.Unlock()
 			if first {
-				// While the command runs, a second exec with a new scope starts
-				// replacing the proxy and its Docker request stalls.
+				// While the command runs, queue a second exec with a new scope.
+				// It may start replacing the proxy only after this command returns.
 				go func() {
 					_, lifecycleErr = b.Exec(ctx, "9", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, ScopeDomains: []string{"xxx.com"}})
 					close(lifecycleDone)
 				}()
-				select {
-				case <-stalled:
-				case <-lifecycleDone:
-				}
 			}
 			w.WriteHeader(http.StatusOK)
 		case "GET /exec/exec-1/json":
@@ -499,13 +505,18 @@ func TestDockerBackendExecReportsProxyAddrWhileLifecycleStalls(t *testing.T) {
 	select {
 	case r := <-done:
 		done <- r
-		want := []string{"artex-egress-9"}
-		wantRevision := time.Date(2026, 12, 21, 10, 0, 1, 0, time.UTC).UnixNano() + 1
+		want := []string{"artex-egress-9", "172.29.0.1"}
+		wantRevision := time.Date(2026, 12, 21, 10, 0, 1, 0, time.UTC).UnixNano()
 		if r.err != nil || !slices.Equal(r.resp.ProxyHosts, want) || r.resp.ProxyRevision != wantRevision {
 			t.Fatalf("Exec = %q revision %d, %v; want %q revision %d", r.resp.ProxyHosts, r.resp.ProxyRevision, r.err, want, wantRevision)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("a finished command waited for another exec's stalled Docker request")
+		t.Fatal("a finished command waited for a queued topology refresh")
+	}
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("topology refresh did not start after the command released its proxy")
 	}
 }
 
