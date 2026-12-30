@@ -130,8 +130,23 @@ func (b *DockerBackend) verifyMCP(ctx context.Context, id string, labels map[str
 	if err != nil {
 		return fmt.Errorf("inspect MCP container: %w", err)
 	}
-	if v.ID != id || limit <= 0 || v.HostConfig.Memory != limit || v.HostConfig.MemorySwap != limit {
+	if v.ID != id || limit <= 0 || v.HostConfig.Memory != limit {
 		return fmt.Errorf("cannot verify MCP container ID and memory limits")
+	}
+	if v.HostConfig.MemorySwap != limit {
+		// Docker normalizes an equal Memory/MemorySwap request to -1 when the
+		// host kernel cannot enforce swap accounting. Accept only that exact
+		// daemon-reported capability fallback; the hard memory cap above must
+		// still match, and every other swap mismatch remains fail-closed.
+		if v.HostConfig.MemorySwap != -1 {
+			return fmt.Errorf("cannot verify MCP container ID and memory limits")
+		}
+		var info struct {
+			SwapLimit *bool `json:"SwapLimit"`
+		}
+		if _, err := b.mcpInventoryGET(ctx, "/info", &info); err != nil || info.SwapLimit == nil || *info.SwapLimit {
+			return fmt.Errorf("cannot verify MCP container swap limit fallback")
+		}
 	}
 	for key, value := range labels {
 		if v.Config.Labels[key] != value {

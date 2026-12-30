@@ -142,6 +142,49 @@ func TestMCPVerifyBeforeStart(t *testing.T) {
 	}
 }
 
+func TestMCPVerifyAllowsUnsupportedSwapLimitFallback(t *testing.T) {
+	labels := map[string]string{
+		LabelManagedBy: ManagedByRunner,
+		LabelComponent: componentMCP,
+		LabelTask:      "t1",
+		labelMCPName:   "fixture",
+	}
+	limit := int64(512 << 20)
+	for _, tc := range []struct {
+		name      string
+		swapLimit any
+		wantErr   bool
+	}{
+		{name: "unsupported", swapLimit: false},
+		{name: "supported", swapLimit: true, wantErr: true},
+		{name: "missing capability", swapLimit: nil, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/containers/" + budgetID + "/json":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Id": budgetID, "Config": map[string]any{"Labels": labels},
+						"HostConfig": map[string]int64{"Memory": limit, "MemorySwap": -1},
+					})
+				case "/info":
+					if tc.swapLimit == nil {
+						fmt.Fprint(w, `{}`)
+					} else {
+						_ = json.NewEncoder(w).Encode(map[string]any{"SwapLimit": tc.swapLimit})
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			err := b.verifyMCP(t.Context(), budgetID, labels, limit)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("verifyMCP error = %v, wantErr=%t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestMCPBudgetRejectsUncertainInventory(t *testing.T) {
 	for _, tc := range []struct{ name, list, inspect string }{
 		{"redirect", "", ""},

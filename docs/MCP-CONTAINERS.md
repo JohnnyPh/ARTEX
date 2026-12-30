@@ -119,6 +119,14 @@ a limit, the runner removes the new container and tracks failed removals
 for cleanup. Admission also fails on redirected inventory requests,
 duplicate JSON keys or list and inspect responses larger than 8 MiB.
 
+The runner requests equal Docker `Memory` and `MemorySwap` limits, which
+disables swap on hosts that support swap accounting. When the host kernel
+cannot enforce per-container swap limits, Docker keeps the hard `Memory` cap,
+normalizes `MemorySwap` to `-1`, and reports `SwapLimit=false` from `/info`.
+The runner accepts only that verified daemon fallback. A missing capability
+report, a different hard-memory limit, or any other swap mismatch still
+refuses the MCP container before it starts.
+
 Idle sessions and stopped containers still count until removed. Calls to
 existing sessions can continue at capacity. Waiting for a new session uses the original MCP deadline, including
 for tool discovery. A timeout while waiting leaves existing sessions intact.
