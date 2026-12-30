@@ -3196,5 +3196,6 @@
   "PPPoE redial is not configured on the ARTEX server": "Panggilan ulang PPPoE belum dikonfigurasi di server ARTEX",
   "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Kunci RouterOS khusus disimpan sebagai secret server yang hanya dapat dibaca root. Kunci tidak pernah dikirim ke browser atau dipasang ke worker agen.",
   "Redialing safely…": "Memanggil ulang dengan aman…",
-  "Redial ARTEX now": "Panggil ulang ARTEX sekarang"
+  "Redial ARTEX now": "Panggil ulang ARTEX sekarang",
+  "The main agent is running; type /btw to ask a side question…": "Agen utama sedang berjalan; ketik /btw untuk mengajukan pertanyaan sampingan…"
 }

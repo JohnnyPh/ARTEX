@@ -3196,5 +3196,6 @@
   "PPPoE redial is not configured on the ARTEX server": "La reconnexion PPPoE n’est pas configurée sur le serveur ARTEX",
   "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "La clé RouterOS dédiée est stockée comme secret serveur lisible uniquement par root. Elle n’est jamais envoyée au navigateur ni montée dans les workers des agents.",
   "Redialing safely…": "Reconnexion sécurisée…",
-  "Redial ARTEX now": "Reconnecter ARTEX maintenant"
+  "Redial ARTEX now": "Reconnecter ARTEX maintenant",
+  "The main agent is running; type /btw to ask a side question…": "L’agent principal est en cours d’exécution ; saisissez /btw pour poser une question annexe…"
 }

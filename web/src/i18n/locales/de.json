@@ -3181,5 +3181,21 @@
   "Python PoC copied": "Python-PoC kopiert",
   "No Python script generated.": "Kein Python-Skript erzeugt.",
   "Shell PoC copied": "Shell-PoC kopiert",
-  "No shell script generated.": "Kein Shell-Skript erzeugt."
+  "No shell script generated.": "Kein Shell-Skript erzeugt.",
+  "Instruction queued for the next model turn": "Anweisung für den nächsten Modellzug eingereiht",
+  "Message the Planner": "Nachricht an den Planer",
+  "Steer the Planner; the instruction is applied before its next action…": "Planer steuern; die Anweisung wird vor seiner nächsten Aktion angewendet…",
+  "The main agent is running; send an owner instruction to steer its next action…": "Der Hauptagent läuft; sende eine Besitzeranweisung, um seine nächste Aktion zu steuern…",
+  "PPPoE rotated from {old} to {new}": "PPPoE wurde von {old} auf {new} umgestellt",
+  "One or more agent turns exceeded the 30-second safe boundary and were resumed cleanly.": "Mindestens ein Agentenlauf überschritt die sichere 30-Sekunden-Grenze und wurde mit sauberem Kontext fortgesetzt.",
+  "PPPoE redial failed: {error}": "PPPoE-Neueinwahl fehlgeschlagen: {error}",
+  "Dedicated ARTEX PPPoE": "Dediziertes ARTEX-PPPoE",
+  "Redial uses an A/B make-before-break cutover: RouterOS connects and tests the candidate first, then swaps the ARTEX route. A failed candidate is never promoted.": "Die Neueinwahl verwendet eine unterbrechungsfreie A/B-Umschaltung: RouterOS verbindet und prüft zuerst den Kandidaten und wechselt danach die ARTEX-Route. Ein fehlgeschlagener Kandidat wird nie aktiviert.",
+  "Automatic rotation runs hourly only while the current session is active. The 15-minute idle shutdown remains authoritative and is never woken by the scheduler.": "Die automatische Rotation läuft stündlich nur bei aktiver Sitzung. Die Abschaltung nach 15 Minuten Leerlauf bleibt maßgeblich und wird vom Zeitplaner nicht aufgeweckt.",
+  "Could not load PPPoE redial status": "PPPoE-Neueinwahlstatus konnte nicht geladen werden",
+  "Router {router} · hourly rotation · idle timeout {minutes} minutes": "Router {router} · stündliche Rotation · Leerlaufzeitlimit {minutes} Minuten",
+  "PPPoE redial is not configured on the ARTEX server": "Die PPPoE-Neueinwahl ist auf dem ARTEX-Server nicht konfiguriert",
+  "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Der dedizierte RouterOS-Schlüssel wird als nur für root lesbares Servergeheimnis gespeichert. Er wird nie an den Browser gesendet oder in Agent-Worker eingebunden.",
+  "Redialing safely…": "Sichere Neueinwahl läuft…",
+  "Redial ARTEX now": "ARTEX jetzt neu einwählen"
 }

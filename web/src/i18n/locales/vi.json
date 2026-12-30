@@ -3196,5 +3196,6 @@
   "PPPoE redial is not configured on the ARTEX server": "Quay số lại PPPoE chưa được cấu hình trên máy chủ ARTEX",
   "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Khóa RouterOS chuyên dụng được lưu dưới dạng secret máy chủ chỉ root được đọc. Khóa không bao giờ được gửi tới trình duyệt hoặc mount vào worker của agent.",
   "Redialing safely…": "Đang quay số lại an toàn…",
-  "Redial ARTEX now": "Quay số lại ARTEX ngay"
+  "Redial ARTEX now": "Quay số lại ARTEX ngay",
+  "The main agent is running; type /btw to ask a side question…": "Main agent đang chạy; nhập /btw để hỏi một câu hỏi bên lề…"
 }

@@ -3196,5 +3196,6 @@
   "PPPoE redial is not configured on the ARTEX server": "PPPoE yeniden arama ARTEX sunucusunda yapılandırılmamış",
   "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "Özel RouterOS anahtarı yalnızca root tarafından okunabilen bir sunucu sırrı olarak saklanır. Tarayıcıya gönderilmez ve ajan worker'larına bağlanmaz.",
   "Redialing safely…": "Güvenli biçimde yeniden aranıyor…",
-  "Redial ARTEX now": "ARTEX’i şimdi yeniden ara"
+  "Redial ARTEX now": "ARTEX’i şimdi yeniden ara",
+  "The main agent is running; type /btw to ask a side question…": "Ana ajan çalışıyor; yan bir soru sormak için /btw yazın…"
 }

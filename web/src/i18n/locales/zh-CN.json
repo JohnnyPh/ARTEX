@@ -3196,5 +3196,6 @@
   "PPPoE redial is not configured on the ARTEX server": "ARTEX 服务器尚未配置 PPPoE 重拨",
   "The dedicated RouterOS key is stored as a root-only server secret. It is never sent to the browser or mounted into agent workers.": "专用 RouterOS 密钥作为仅 root 可读的服务器密钥保存。它不会发送到浏览器，也不会挂载到代理 worker 中。",
   "Redialing safely…": "正在安全重拨…",
-  "Redial ARTEX now": "立即重拨 ARTEX"
+  "Redial ARTEX now": "立即重拨 ARTEX",
+  "The main agent is running; type /btw to ask a side question…": "主代理正在运行；输入 /btw 可提出旁支问题…"
 }

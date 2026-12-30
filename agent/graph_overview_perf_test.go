@@ -1003,7 +1003,7 @@ func legacyGraphOverviewDataFor(t *ToolSet, ctx context.Context, planning bool) 
 	} else {
 		out["paused_intents"] = compactIntents(paused, parentsOf, yieldsOf)
 		out["paused_intents_total"] = pausedTotal
-		out["paused_work_instruction"] = "Human-paused work must not be duplicated or silently resumed. If remaining work depends on it, report_planning_wait using its ID. A pause is not completion."
+		out["paused_work_instruction"] = "A pause is not completion. An entry with pause_reason=operator_input is waiting for the operator's reply; it was NOT paused by the owner and must not be described as an owner pause, duplicated, or silently resumed. An entry without that reason is owner-paused work and must not be duplicated or silently resumed. If remaining work depends on either kind, report_planning_wait using its ID."
 	}
 	if dt, err := t.ts.CountFinishedIntents(); err == nil {
 		out["done_intents_total"] = dt
