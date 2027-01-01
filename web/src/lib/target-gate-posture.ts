@@ -71,6 +71,12 @@ export function createPostureRefresher<T>(
 
 export type TargetGatePostureCounts = { ungated: number; optedOut: number; turbo: number };
 
+// Turbo is an expected task mode and has its own task-level badge. The global
+// posture banner is reserved for a target-gate warning that needs attention.
+export function hasTargetGatePostureWarning(posture: TargetGatePostureCounts): boolean {
+  return posture.ungated > 0;
+}
+
 // readPostureCounts validates a posture response. Invalid gate counts make the whole posture
 // unknown (null). The Turbo count is independent of them: an older backend omits it, so a missing
 // or invalid value reads as 0 and never turns a valid gate posture into "unavailable".

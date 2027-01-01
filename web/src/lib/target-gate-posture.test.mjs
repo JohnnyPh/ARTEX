@@ -13,7 +13,7 @@ const code = ts.transpileModule(readFileSync(sourceURL, "utf8"), {
 }).outputText;
 const context = { exports: {}, require, AbortController, setTimeout, clearTimeout, Promise, Error };
 vm.runInNewContext(code, context, { filename: "target-gate-posture.js" });
-const { createPostureRefresher, readPostureCounts } = context.exports;
+const { createPostureRefresher, hasTargetGatePostureWarning, readPostureCounts } = context.exports;
 const neverSettles = () => new Promise(() => undefined);
 
 test("a hung initial request becomes unavailable within the deadline", async () => {
@@ -131,4 +131,9 @@ test("posture counts read Turbo separately and treat a missing or invalid Turbo 
     null,
   );
   assert.equal(readPostureCounts({ ungated_unfinished_tasks: "1", explicit_opt_out_tasks: 0 }), null);
+});
+
+test("the global posture banner ignores Turbo-only status", () => {
+  assert.equal(hasTargetGatePostureWarning({ ungated: 0, optedOut: 0, turbo: 1 }), false);
+  assert.equal(hasTargetGatePostureWarning({ ungated: 1, optedOut: 0, turbo: 1 }), true);
 });
