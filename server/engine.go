@@ -984,6 +984,26 @@ func (e *Engine) drainOwnerSteer(key string) (string, bool) {
 	return msg, true
 }
 
+func (e *Engine) peekOwnerSteer(key string) []string {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	return append([]string(nil), e.ownerSteerBox[key]...)
+}
+
+func (e *Engine) ackOwnerSteer(key string, count int) {
+	if count <= 0 {
+		return
+	}
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	q := e.ownerSteerBox[key]
+	if count >= len(q) {
+		delete(e.ownerSteerBox, key)
+		return
+	}
+	e.ownerSteerBox[key] = append([]string(nil), q[count:]...)
+}
+
 func (e *Engine) hasOwnerSteer(key string) bool {
 	e.steerMu.Lock()
 	defer e.steerMu.Unlock()
@@ -1001,6 +1021,26 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	e.steerMu.Lock()
 	defer e.steerMu.Unlock()
 	return popQueued(e.steerBox, intentID)
+}
+
+func (e *Engine) peekSteer(intentID int64) []string {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	return append([]string(nil), e.steerBox[intentID]...)
+}
+
+func (e *Engine) ackSteer(intentID int64, count int) {
+	if count <= 0 {
+		return
+	}
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	q := e.steerBox[intentID]
+	if count >= len(q) {
+		delete(e.steerBox, intentID)
+		return
+	}
+	e.steerBox[intentID] = append([]string(nil), q[count:]...)
 }
 
 func (e *Engine) hasSteer(intentID int64) bool {
@@ -1200,6 +1240,10 @@ func rawHTTPUsesStructuredCompiler(input []byte) bool {
 type steerHooks struct {
 	inner        harness.HookRunner
 	turnBoundary func() string
+	peek         func() []string
+	ack          func(int)
+	ownerPeek    func() []string
+	ownerAck     func(int)
 	drain        func() (string, bool)
 	ownerDrain   func() (string, bool)
 	pending      func() bool
@@ -1221,9 +1265,11 @@ type steerHooks struct {
 }
 
 type steerReminderState struct {
-	mu      sync.Mutex
-	owner   []string
-	planner []string
+	mu              sync.Mutex
+	owner           []string
+	planner         []string
+	inflightOwner   []string
+	inflightPlanner []string
 }
 
 const controlTurnHandoff = "[Control handoff] A trusted steering instruction arrived after this model turn began. Start the next model turn now; the platform will deliver the instruction through the system reminder before any further action."
@@ -1270,7 +1316,7 @@ func reminderSection(b *strings.Builder, heading, guidance string, messages []st
 }
 
 // SystemReminder is called by Norma immediately before every model request. It
-// drains newly queued control only at that boundary. A fresh instruction is
+// peeks at newly queued control only at that boundary. A fresh instruction is
 // authoritative control exactly once; later requests retain its exact text as
 // already-delivered context so compaction cannot lose it, without making the
 // model treat the same request as a new command after every tool call.
@@ -1282,16 +1328,28 @@ func (h steerHooks) SystemReminder() string {
 	if h.reminders == nil {
 		return platform
 	}
+	freshOwner := []string(nil)
+	if h.ownerPeek != nil {
+		freshOwner = h.ownerPeek()
+	} else {
+		freshOwner = drainSteeringQueue(h.ownerDrain)
+	}
+	freshPlanner := []string(nil)
+	if h.peek != nil {
+		freshPlanner = h.peek()
+	} else {
+		freshPlanner = drainSteeringQueue(h.drain)
+	}
 	h.reminders.mu.Lock()
-	defer h.reminders.mu.Unlock()
 	previousOwner := append([]string(nil), h.reminders.owner...)
 	previousPlanner := append([]string(nil), h.reminders.planner...)
-	freshOwner := drainSteeringQueue(h.ownerDrain)
-	freshPlanner := drainSteeringQueue(h.drain)
-	h.reminders.owner = append(h.reminders.owner, freshOwner...)
-	h.reminders.planner = append(h.reminders.planner, freshPlanner...)
-	if platform == "" && len(h.reminders.owner) == 0 && len(h.reminders.planner) == 0 {
-		return ""
+	h.reminders.inflightOwner = append(h.reminders.inflightOwner[:0], freshOwner...)
+	h.reminders.inflightPlanner = append(h.reminders.inflightPlanner[:0], freshPlanner...)
+	h.reminders.mu.Unlock()
+	if platform == "" && len(previousOwner) == 0 && len(previousPlanner) == 0 {
+		if len(freshOwner) == 0 && len(freshPlanner) == 0 {
+			return ""
+		}
 	}
 	var b strings.Builder
 	if platform != "" {
@@ -1308,6 +1366,30 @@ func (h steerHooks) SystemReminder() string {
 	reminderSection(&b, "[AUTHENTICATED OWNER CONTROL — MUST FOLLOW]",
 		"The following newly delivered messages came from the authenticated task owner. Under RFC 2119 terminology, you MUST follow them. Interpret each according to its content: it may be a question, correction, or command. Answer questions directly; do not turn them into extra work unless answering requires it. They supersede the prior plan and any planner course correction; when owner instructions conflict, the latest one MUST take precedence. After any necessary actions, reply to the owner with a normal, standard final response rather than announcing readiness for another steering instruction.", freshOwner, false)
 	return strings.TrimSpace(b.String())
+}
+
+// acknowledgeControl commits only the instructions present in the successful
+// model request. SystemReminder merely peeks at the queues: a quota/auth/network
+// failure before the model answers therefore leaves the instructions pending for
+// the next request or run instead of silently losing them.
+func (h steerHooks) acknowledgeControl() {
+	if h.reminders == nil {
+		return
+	}
+	h.reminders.mu.Lock()
+	owner := append([]string(nil), h.reminders.inflightOwner...)
+	planner := append([]string(nil), h.reminders.inflightPlanner...)
+	h.reminders.inflightOwner = nil
+	h.reminders.inflightPlanner = nil
+	h.reminders.owner = append(h.reminders.owner, owner...)
+	h.reminders.planner = append(h.reminders.planner, planner...)
+	h.reminders.mu.Unlock()
+	if len(owner) > 0 && h.ownerAck != nil {
+		h.ownerAck(len(owner))
+	}
+	if len(planner) > 0 && h.ack != nil {
+		h.ack(len(planner))
+	}
 }
 
 func (h steerHooks) controlPending() bool {
@@ -1373,6 +1455,7 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	h.acknowledgeControl()
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -1391,6 +1474,10 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	if h.inner != nil {
 		prevent, blocking, msg = h.inner.Stop(ctx, messages)
 	}
+	// Stop is reached only after a model response completed. Acknowledge the
+	// request-local control it actually saw before checking whether newer control
+	// arrived while that response was streaming.
+	h.acknowledgeControl()
 	// A control message may arrive while the model is streaming a text-only final
 	// turn. Do not consume it here and do not disguise it as a tool failure. Force
 	// one more turn; Norma's per-turn system-reminder callback drains and delivers
@@ -1735,6 +1822,28 @@ func (e *Engine) quietSkips(t *Task) bool {
 	return e.quietSkipEdge(t) && !e.finishedWorkNeedsPlan(t, finished) && t.drainTriggersIfNoOOB(len(finished))
 }
 
+func (e *Engine) workerBatchActive(t *Task) bool {
+	if t == nil || t.Store == nil {
+		return false
+	}
+	running, ready, err := t.Store.WorkerLoad()
+	return err == nil && (running > 0 || ready > 0)
+}
+
+// deferWorkerBatchEdge keeps worker-generated done/finding events queued until
+// every running or ready intent in the dispatched batch has drained. Explicit
+// owner steering and non-worker events (goal/hint/approval/OOB/etc.) still wake
+// Planner immediately.
+func (e *Engine) deferWorkerBatchEdge(t *Task) bool {
+	if t == nil || !t.onlyWorkerProgressTriggers() {
+		return false
+	}
+	if e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) {
+		return false
+	}
+	return e.workerBatchActive(t)
+}
+
 // plannerGateContext tags a planning round's context for the target gate: the
 // task, the "planner" lane (so an approval request raised from the round shows
 // inline in the planner transcript) and the approval scope. wait bounds how long
@@ -1990,13 +2099,12 @@ func (e *Engine) cleanupMirroredStop(ctx context.Context, t *Task, pause bool, c
 
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	interval := plannerHeartbeatInterval(t)
-	// Heartbeat deadlines are independent of edge traffic. Quiet-mode skips
-	// cannot keep postponing the periodic supervision of an otherwise idle task.
-	heartbeat := time.NewTicker(interval)
+	// Re-arm from the end of every real planning round. A process-start-aligned
+	// ticker can fire seconds after a freshly completed edge/recovery round and
+	// spend another planner call immediately.
+	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
-	// lastRoundEnd is when the last real planning round returned. A ticker
-	// holds a tick that fires while a round runs; delivered when the round
-	// ends, it would start a second round at once (staleHeartbeat).
+	// lastRoundEnd is when the last real planning round returned.
 	var lastRoundEnd time.Time
 	recovery := time.NewTimer(time.Hour)
 	recovery.Stop()
@@ -2005,7 +2113,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	armRecovery := func() {
 		recovery.Stop()
 		recoveryC = nil
-		if e.IsDeleting(t.ID) || e.planningBlocked(ctx, t) || e.banHoldsPlanning(t) {
+		if e.IsDeleting(t.ID) || e.planningBlocked(ctx, t) || e.banHoldsPlanning(t) || e.workerBatchActive(t) {
 			return
 		}
 		state, err := t.Store.PlanningProgress(ctx)
@@ -2108,6 +2216,18 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if e.banHoldsPlanning(t) {
 			return
 		}
+		if src == "recovery" && e.workerBatchActive(t) {
+			log.Printf("[planner] task %s recovery deferred: dispatched worker batch is still active", t.ID)
+			return
+		}
+		if src == "heartbeat" && e.workerBatchActive(t) {
+			log.Printf("[planner] task %s heartbeat deferred: dispatched worker batch is still active", t.ID)
+			return
+		}
+		if src == "edge" && e.deferWorkerBatchEdge(t) {
+			log.Printf("[planner] task %s worker progress queued: waiting for the dispatched batch to drain", t.ID)
+			return
+		}
 		allowed, progressErr := t.Store.PlanningAllowed(ctx, time.Now())
 		if progressErr != nil {
 			log.Printf("[planner] task %s cannot validate recovery state: %v", t.ID, progressErr)
@@ -2180,7 +2300,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		plannerHooks := steerHooks{
 			inner:        t.TargetGuard.Hooks(),
 			turnBoundary: turnBoundary,
-			ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+			ownerPeek:    func() []string { return e.peekOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+			ownerAck:     func(n int) { e.ackOwnerSteer(ownerAgentSteerKey(t.ID, "planner"), n) },
 			ownerPending: func() bool { return e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
 			reminders:    &steerReminderState{},
 		}
@@ -2252,15 +2373,22 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case <-ctx.Done():
 			return
 		case <-t.notify:
+			before := lastRoundEnd
 			runRound("edge") // worker finish / finding / kill / resume / seed first round
-		case tick := <-heartbeat.C:
-			// Periodic safety net: deadlock fallback + wake up to supervise in-flight workers (steer/kill) + periodic recheck.
-			if staleHeartbeat(tick, lastRoundEnd) {
-				break // fired during a round that has just planned: wait for the next one
+			if lastRoundEnd.After(before) {
+				resetPlannerTimer(heartbeat, interval)
 			}
+		case <-heartbeat.C:
+			// Periodic safety net: one round at least interval after the previous
+			// real round, even while a worker batch remains active.
 			runRound("heartbeat")
+			resetPlannerTimer(heartbeat, interval)
 		case <-recoveryC:
+			before := lastRoundEnd
 			runRound("recovery")
+			if lastRoundEnd.After(before) {
+				resetPlannerTimer(heartbeat, interval)
+			}
 		}
 		// Recovery follows a persisted deadline. Edge traffic cannot postpone
 		// either it or the independent heartbeat indefinitely.
@@ -2667,8 +2795,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// cap is a per-intent total, and one rerun round must not reset it back to zero.
 	hooks := steerHooks{
 		inner:        t.Guard.Hooks(),
-		drain:        func() (string, bool) { return e.drainSteer(iid) },
-		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerWorkerSteerKey(iid)) },
+		peek:         func() []string { return e.peekSteer(iid) },
+		ack:          func(n int) { e.ackSteer(iid, n) },
+		ownerPeek:    func() []string { return e.peekOwnerSteer(ownerWorkerSteerKey(iid)) },
+		ownerAck:     func(n int) { e.ackOwnerSteer(ownerWorkerSteerKey(iid), n) },
 		pending:      func() bool { return e.hasSteer(iid) },
 		ownerPending: func() bool { return e.hasOwnerSteer(ownerWorkerSteerKey(iid)) },
 		reminders:    &steerReminderState{},

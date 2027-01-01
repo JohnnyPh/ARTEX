@@ -6072,7 +6072,8 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			mainHooks := steerHooks{
 				inner:        t.TargetGuard.Hooks(),
 				turnBoundary: turnBoundary,
-				ownerDrain:   func() (string, bool) { return s.engine.drainOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
+				ownerPeek:    func() []string { return s.engine.peekOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
+				ownerAck:     func(n int) { s.engine.ackOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent"), n) },
 				ownerPending: func() bool { return s.engine.hasOwnerSteer(ownerAgentSteerKey(t.ID, "mainagent")) },
 				reminders:    &steerReminderState{},
 			}

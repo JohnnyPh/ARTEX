@@ -16,7 +16,8 @@ func TestOwnerSteerUsesTrustedQueueAndNormativeControlMessage(t *testing.T) {
 	}
 	key := ownerWorkerSteerKey(42)
 	h := steerHooks{
-		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(key) },
+		ownerPeek:    func() []string { return e.peekOwnerSteer(key) },
+		ownerAck:     func(n int) { e.ackOwnerSteer(key, n) },
 		ownerPending: func() bool { return e.hasOwnerSteer(key) },
 		reminders:    &steerReminderState{},
 	}
@@ -30,6 +31,10 @@ func TestOwnerSteerUsesTrustedQueueAndNormativeControlMessage(t *testing.T) {
 			t.Errorf("owner control reminder missing %q: %s", want, reminder)
 		}
 	}
+	if !e.hasOwnerSteer(key) {
+		t.Fatal("request-local delivery removed owner control before a model response")
+	}
+	h.PostToolUse(context.Background(), "Bash", nil, nil, false)
 	again := h.SystemReminder()
 	for _, want := range []string{"OWNER REQUEST CONTEXT", "already-delivered context", "normal, standard final response", "focus only"} {
 		if !strings.Contains(again, want) {
@@ -47,7 +52,8 @@ func TestOwnerSteerAfterToolTurnIsFreshOnlyOnce(t *testing.T) {
 	e.registerWorkForTask("7", 42, func(error) {})
 	key := ownerWorkerSteerKey(42)
 	h := steerHooks{
-		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(key) },
+		ownerPeek:    func() []string { return e.peekOwnerSteer(key) },
+		ownerAck:     func(n int) { e.ackOwnerSteer(key, n) },
 		ownerPending: func() bool { return e.hasOwnerSteer(key) },
 		reminders:    &steerReminderState{},
 	}
@@ -58,6 +64,7 @@ func TestOwnerSteerAfterToolTurnIsFreshOnlyOnce(t *testing.T) {
 	if !strings.Contains(first, "newly delivered messages") || !strings.Contains(first, "first question") {
 		t.Fatalf("first reminder=%q", first)
 	}
+	h.PostToolUse(context.Background(), "Bash", nil, nil, false)
 	if err := e.SteerWorkByOwner(42, "latest correction"); err != nil {
 		t.Fatal(err)
 	}
@@ -80,9 +87,11 @@ func TestPlannerSteerCannotImpersonateOwnerControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := steerHooks{
-		drain:      func() (string, bool) { return e.drainSteer(42) },
-		ownerDrain: func() (string, bool) { return e.drainOwnerSteer(ownerWorkerSteerKey(42)) },
-		reminders:  &steerReminderState{},
+		peek:      func() []string { return e.peekSteer(42) },
+		ack:       func(n int) { e.ackSteer(42, n) },
+		ownerPeek: func() []string { return e.peekOwnerSteer(ownerWorkerSteerKey(42)) },
+		ownerAck:  func(n int) { e.ackOwnerSteer(ownerWorkerSteerKey(42), n) },
+		reminders: &steerReminderState{},
 	}
 	blocked, msg, _ := h.PreToolUse(context.Background(), "Bash", nil)
 	if blocked || msg != "" {
@@ -92,6 +101,7 @@ func TestPlannerSteerCannotImpersonateOwnerControl(t *testing.T) {
 	if !strings.HasPrefix(reminder, "[PLANNER COURSE CORRECTION]") || strings.Contains(reminder, "[AUTHENTICATED OWNER CONTROL") {
 		t.Fatalf("planner steering crossed the trusted channel: %q", reminder)
 	}
+	h.PostToolUse(context.Background(), "Bash", nil, nil, false)
 	again := h.SystemReminder()
 	if !strings.Contains(again, "PLANNER COURSE CORRECTION — ALREADY DELIVERED") || strings.Contains(again, "[PLANNER COURSE CORRECTION]\n") {
 		t.Fatalf("planner correction was replayed as a fresh command: %q", again)
@@ -107,7 +117,8 @@ func TestOwnerSteerArrivingDuringFinalTextForcesReminderTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := steerHooks{
-		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(key) },
+		ownerPeek:    func() []string { return e.peekOwnerSteer(key) },
+		ownerAck:     func(n int) { e.ackOwnerSteer(key, n) },
 		ownerPending: func() bool { return e.hasOwnerSteer(key) },
 		reminders:    &steerReminderState{},
 	}
@@ -120,6 +131,38 @@ func TestOwnerSteerArrivingDuringFinalTextForcesReminderTurn(t *testing.T) {
 	}
 	if reminder := h.SystemReminder(); !strings.Contains(reminder, "use the restored SSH route") {
 		t.Fatalf("next-turn reminder=%q", reminder)
+	}
+	e.detachWork(42)
+}
+
+func TestOwnerSteerSurvivesProviderFailureBeforeResponse(t *testing.T) {
+	e := NewEngine(nil)
+	e.registerWorkForTask("7", 42, func(error) {})
+	key := ownerWorkerSteerKey(42)
+	if err := e.SteerWorkByOwner(42, "do not use the phone; use the supplied User-Agent"); err != nil {
+		t.Fatal(err)
+	}
+	newHooks := func() steerHooks {
+		return steerHooks{
+			ownerPeek:    func() []string { return e.peekOwnerSteer(key) },
+			ownerAck:     func(n int) { e.ackOwnerSteer(key, n) },
+			ownerPending: func() bool { return e.hasOwnerSteer(key) },
+			reminders:    &steerReminderState{},
+		}
+	}
+	failedRun := newHooks()
+	if reminder := failedRun.SystemReminder(); !strings.Contains(reminder, "do not use the phone") {
+		t.Fatalf("failed request reminder=%q", reminder)
+	}
+	// No PostToolUse/Stop means no model response arrived. A new run must see the
+	// same owner control as fresh rather than a stale handoff with an empty queue.
+	retryRun := newHooks()
+	if reminder := retryRun.SystemReminder(); !strings.Contains(reminder, "AUTHENTICATED OWNER CONTROL") || !strings.Contains(reminder, "do not use the phone") {
+		t.Fatalf("retry reminder=%q", reminder)
+	}
+	retryRun.PostToolUse(context.Background(), "Bash", nil, nil, false)
+	if e.hasOwnerSteer(key) {
+		t.Fatal("successful retry did not acknowledge owner control")
 	}
 	e.detachWork(42)
 }

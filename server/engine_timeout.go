@@ -566,7 +566,8 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool,
 	plannerHooks := steerHooks{
 		inner:        t.TargetGuard.Hooks(),
 		turnBoundary: turnBoundary,
-		ownerDrain:   func() (string, bool) { return e.drainOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+		ownerPeek:    func() []string { return e.peekOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
+		ownerAck:     func(n int) { e.ackOwnerSteer(ownerAgentSteerKey(t.ID, "planner"), n) },
 		ownerPending: func() bool { return e.hasOwnerSteer(ownerAgentSteerKey(t.ID, "planner")) },
 		reminders:    &steerReminderState{},
 	}

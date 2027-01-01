@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -117,15 +118,22 @@ func (s *Server) beginPPPoEMaintenance(ctx context.Context) (*TurnQuiesce, bool,
 	if h == nil {
 		return nil, false, err
 	}
+	// An automatic RouterOS caller can disconnect before the safe boundary.
+	// That is not permission to force-cancel agent turns for a rotation the
+	// caller will no longer perform. Leave the handle to the caller so it can
+	// release the gate without a cutover.
+	if err != nil && ctx.Err() != nil {
+		return h, false, err
+	}
 	forced := err != nil
 	if forced {
 		for _, taskID := range h.Tasks() {
 			s.engine.queueTaskResumeReminder(taskID,
 				"ARTEX rotated its dedicated PPPoE egress after waiting 30 seconds for a safe model-turn boundary. The still-running call was cancelled as the maintenance backstop. Inspect the last transcript entry before retrying it; continue from preserved state without assuming the tool or model itself was broken.", h.PendingCount(taskID))
-			s.engine.cancelExec(taskID, agent.AbortPlannedMaintenance)
-			s.cancelTaskChat(taskID, agent.AbortPlannedMaintenance)
+			s.engine.cancelExec(taskID, agent.AbortPPPoERedial)
+			s.cancelTaskChat(taskID, agent.AbortPPPoERedial)
 		}
-		s.cancelAllChats(agent.AbortPlannedMaintenance)
+		s.cancelAllChats(agent.AbortPPPoERedial)
 	}
 	return h, forced, nil
 }
@@ -271,11 +279,17 @@ func (s *Server) beginAutomaticPPPoERedial(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusConflict, "PPPoE maintenance is already active")
 		return
 	}
-	h, forced, err := s.beginPPPoEMaintenance(context.Background())
+	h, forced, err := s.beginPPPoEMaintenance(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusConflict, err.Error())
+		if h != nil {
+			s.finishPPPoEMaintenance(h, false, false)
+		}
+		if r.Context().Err() == nil {
+			writeErr(w, http.StatusConflict, err.Error())
+		}
 		return
 	}
+	log.Printf("[pppoe] automatic redial reached a safe turn boundary (forced=%v)", forced)
 	s.pppoeMaintenance = h
 	go func(expected *TurnQuiesce) {
 		timer := time.NewTimer(2 * time.Minute)
@@ -318,6 +332,7 @@ func (s *Server) completeAutomaticPPPoERedial(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusConflict, "PPPoE maintenance is not active")
 		return
 	}
+	log.Printf("[pppoe] automatic redial completed (success=%v)", req.Success)
 	s.finishPPPoEMaintenance(h, req.Success, false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

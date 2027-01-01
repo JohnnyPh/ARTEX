@@ -47,6 +47,8 @@ var (
 		"After the task hit timeout it waited for running Workers to wrap up gracefully, but the 90-second drain grace was still not enough, so a hard cancel was performed; intents are marked exhausted, and facts and assets already written during wrap-up are kept")
 	AbortPlannedMaintenance = cause("planned_maintenance", "The platform entered planned maintenance",
 		"ARTEX paused new model turns for a planned network or service transition. It first waited up to 30 seconds for the current model/tool turn to persist its results; cancellation only occurred when that grace expired. The next run resumes from the preserved transcript with a platform continuation reminder")
+	AbortPPPoERedial = cause("pppoe_redial", "ARTEX rotated its dedicated public IP",
+		"The hourly make-before-break PPPoE rotation waited up to 30 seconds for this model/tool turn to reach a persisted boundary. The turn exceeded that grace and was cancelled only as the cutover backstop; its transcript is preserved and the next run receives a continuation reminder")
 
 	// Per-work context.
 	AbortKilledByPlanner = cause("killed_by_planner", "The planner terminated this intent",

@@ -85,6 +85,52 @@ func TestStaleHeartbeatAfterLongRound(t *testing.T) {
 	})
 }
 
+func TestPlannerHeartbeatTimerRestartsAfterRound(t *testing.T) {
+	const interval = 80 * time.Millisecond
+	heartbeat := time.NewTimer(interval)
+	defer heartbeat.Stop()
+	time.Sleep(50 * time.Millisecond) // a round completed late in the old interval
+	resetPlannerTimer(heartbeat, interval)
+	select {
+	case <-heartbeat.C:
+		t.Fatal("heartbeat kept its process-start deadline instead of restarting from the completed round")
+	case <-time.After(45 * time.Millisecond):
+	}
+	select {
+	case <-heartbeat.C:
+	case <-time.After(70 * time.Millisecond):
+		t.Fatal("restarted heartbeat did not fire after a full interval")
+	}
+}
+
+func TestPlannerDefersWorkerProgressUntilBatchDrains(t *testing.T) {
+	_, task, e := planningLoopFixture(t)
+	id, err := task.Store.AddIntent(map[string]any{"summary": "first dispatched fixture"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.NotifyDone(id)
+	if !e.deferWorkerBatchEdge(task) {
+		t.Fatal("worker completion woke Planner while another dispatched intent was still ready")
+	}
+	if err := task.Store.SetNodeState(id, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if e.deferWorkerBatchEdge(task) {
+		t.Fatal("Planner stayed deferred after the dispatched batch drained")
+	}
+
+	id2, err := task.Store.AddIntent(map[string]any{"summary": "second dispatched fixture"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.NotifyDone(id2)
+	task.NotifyHint("human", []string{"operator changed the plan"})
+	if e.deferWorkerBatchEdge(task) {
+		t.Fatal("an explicit operator hint was hidden behind worker-batch coalescing")
+	}
+}
+
 // Resume clears the recovery state and nudges a round. When it lands while a
 // failing round is still running, that round's failure is saved after the
 // reset; the engine must clear it again, or the operator's Resume is lost and

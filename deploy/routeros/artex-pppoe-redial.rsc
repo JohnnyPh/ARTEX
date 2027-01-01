@@ -122,15 +122,15 @@
         :local begun false
 
         :onerror err in={
-            /tool/fetch url=$beginURL http-method=post http-header-field=$header http-data="{}" output=none
+            /tool/fetch url=$beginURL http-method=post http-header-field=$header http-data="{}" output=none idle-timeout=45s
             :set begun true
             /system/script/run artex-pppoe-redial-force
-            /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":true}" output=none
+            /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":true}" output=none idle-timeout=45s
             :set begun false
         } do={
             :if ($begun) do={
                 :onerror cleanupErr in={
-                    /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":false}" output=none
+                    /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":false}" output=none idle-timeout=45s
                 } do={
                     :log error ("ARTEX PPPoE maintenance release failed: " . $cleanupErr)
                 }

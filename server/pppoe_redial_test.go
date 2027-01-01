@@ -112,3 +112,33 @@ func TestAutomaticPPPoERedialRoutesUseMaintenanceTokenWithoutSession(t *testing.
 		t.Fatalf("complete status=%d body=%s", completeRec.Code, completeRec.Body.String())
 	}
 }
+
+func TestAutomaticPPPoERedialCallerDisconnectDoesNotCancelTurns(t *testing.T) {
+	e := NewEngine(nil)
+	runCtx, stopRun := context.WithCancel(context.Background())
+	defer stopRun()
+	_, done := e.registerTurnRun(runCtx, "39")
+	defer done()
+	s := &Server{engine: e}
+	requestCtx, disconnect := context.WithCancel(context.Background())
+	disconnect()
+	h, forced, err := s.beginPPPoEMaintenance(requestCtx)
+	if err == nil || h == nil || forced {
+		t.Fatalf("handle=%v forced=%v err=%v, want a retained non-forced handle", h, forced, err)
+	}
+	if pending := h.PendingCount("39"); pending != 1 {
+		t.Fatalf("pending=%d, want the running turn left intact", pending)
+	}
+	h.End("automatic redial request disconnected; no cutover occurred")
+}
+
+func TestRouterOSAutomaticRedialWaitsPastTurnGrace(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "deploy", "routeros", "artex-pppoe-redial.rsc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(b)
+	if got := strings.Count(script, "idle-timeout=45s"); got != 3 {
+		t.Fatalf("RouterOS begin/complete fetch timeout count=%d, want 3", got)
+	}
+}

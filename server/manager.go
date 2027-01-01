@@ -2992,6 +2992,24 @@ func (t *Task) pendingDone() []int64 {
 	return ids
 }
 
+// onlyWorkerProgressTriggers reports that every queued planning trigger came
+// from workers in the current dispatch batch. Those events remain queued until
+// the batch drains, so Planner receives one consolidated delta instead of one
+// LLM round per finishing worker/finding.
+func (t *Task) onlyWorkerProgressTriggers() bool {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	if len(t.pendingTriggers) == 0 {
+		return false
+	}
+	for _, ev := range t.pendingTriggers {
+		if ev.Kind != "done" && ev.Kind != "finding" {
+			return false
+		}
+	}
+	return true
+}
+
 // drainTriggersIfNoOOB atomically clears pending triggers and returns true
 // unless an asynchronous oob_callback, approval or target-health trigger is
 // queued, or more workers finished than the done ones the caller looked at, in
