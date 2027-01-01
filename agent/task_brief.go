@@ -272,8 +272,9 @@ func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
 }
 
 // checkActiveLeaseForNewIntent prevents the planner from queuing a competing
-// mutating intent against a host with an active (non-stale) mutation lease,
-// unless the intent is read-only or explicitly sets wait_for_lease=true.
+// mutating intent against a host with an active (non-stale) mutation lease.
+// A human can deliberately queue work with wait_for_lease=true, but the planner
+// must not fill worker slots with lease waiters while the holder progresses.
 func (t *ToolSet) checkActiveLeaseForNewIntent(it intentItem) error {
 	if !intercept.StatefulGuardEnabled() || t.statefulGuard == nil || t.taskID <= 0 {
 		return nil
@@ -281,7 +282,7 @@ func (t *ToolSet) checkActiveLeaseForNewIntent(it intentItem) error {
 	if !intentLooksMutating(it.Summary) {
 		return nil
 	}
-	if it.WaitForLease {
+	if it.WaitForLease && t.worker != "planner" {
 		return nil
 	}
 	taskIDStr := strconv.FormatInt(t.taskID, 10)
@@ -295,8 +296,14 @@ func (t *ToolSet) checkActiveLeaseForNewIntent(it intentItem) error {
 			if summary := quoteHookRefusals(intercept.SanitizeLeaseSummary(ls.HolderIntentSummary)); summary != "" {
 				summaryNote = fmt.Sprintf(" (%q)", summary)
 			}
+			if t.worker == "planner" {
+				return fmt.Errorf(
+					"host %s has an active mutation lease held by intent #%d%s (held %ds, last heartbeat %ds ago): do not dispatch another mutating intent or occupy a worker with wait_for_lease; wait for intent #%d to finish, choose read-only work, or choose another host",
+					ls.Host, ls.HolderIntentID, summaryNote, ls.AgeSeconds, ls.LastHeartbeatAgeSeconds, ls.HolderIntentID,
+				)
+			}
 			return fmt.Errorf(
-				"host %s has an active mutation lease held by intent #%d%s (held %ds, last heartbeat %ds ago): pick a read-only direction, wait for intent #%d to finish, or set wait_for_lease: true on add_intent",
+				"host %s has an active mutation lease held by intent #%d%s (held %ds, last heartbeat %ds ago): pick a read-only direction, wait for intent #%d to finish, or deliberately set wait_for_lease: true",
 				ls.Host, ls.HolderIntentID, summaryNote, ls.AgeSeconds, ls.LastHeartbeatAgeSeconds, ls.HolderIntentID,
 			)
 		}

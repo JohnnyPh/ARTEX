@@ -51,4 +51,8 @@ func TestLLMConnectionGenerationDropsIdleKeepAliveBeforeNextRequest(t *testing.T
 	if got := connections.Load(); got != 2 {
 		t.Fatalf("request after the egress change used %d connections, want a fresh connection", got)
 	}
+	generationTransport := wrapped.(*llmConnectionGenerationTransport)
+	if generationTransport.base == pool {
+		t.Fatal("egress generation change retained the old transport pool")
+	}
 }

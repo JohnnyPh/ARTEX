@@ -3194,6 +3194,7 @@ func taskExecutionPaused(cause error) bool {
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "sandbox_unavailable", "target_unhealthy", "task_deleted", "planned_maintenance",
+		"pppoe_redial",
 		// A pause or queue hold mirrored from the persisted row stops the
 		// run the same way: the intent returns to open and is re-claimed
 		// only after Resume or dequeue.

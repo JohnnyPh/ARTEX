@@ -76,6 +76,8 @@ func TestUnfinishedIntentLeavesAnAutomaticCheckpoint(t *testing.T) {
 			cancel: func(e *Engine, _ string, id int64) { _ = e.ControlWork(context.Background(), id, "pause") }},
 		"shutdown": {commands: []string{"echo data > loot.txt", "sleep 30"}, state: "running",
 			cancel: func(e *Engine, id string, _ int64) { e.cancelExec(id, agent.AbortShutdown) }},
+		"pppoe redial": {commands: []string{"echo data > loot.txt", "sleep 30"}, state: "open",
+			cancel: func(e *Engine, id string, _ int64) { e.cancelExec(id, agent.AbortPPPoERedial) }},
 		"lost claim":   {commands: []string{"echo data > loot.txt"}, loseClaim: true, state: "running"},
 		"nothing done": {state: "exhausted"},
 	} {
@@ -138,6 +140,13 @@ func TestUnfinishedIntentLeavesAnAutomaticCheckpoint(t *testing.T) {
 
 			if intent, err = task.Store.GetNode(intentID); err != nil || intent.State != tc.state {
 				t.Fatalf("intent state=%v err=%v, want %s", intent, err, tc.state)
+			}
+			if name == "pppoe redial" {
+				select {
+				case <-task.notify:
+					t.Fatal("PPPoE maintenance cancellation woke the planner")
+				default:
+				}
 			}
 			// Only an end that says something about the target counts as a dead end.
 			var record string

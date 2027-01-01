@@ -196,11 +196,21 @@ func TestTaskBriefAndCompetingMutatingIntentRejection(t *testing.T) {
 		t.Fatalf("expected prose-only wait_for_lease mention to be rejected without structured field, got err=%v res=%s", err, res.Flatten())
 	}
 
-	// Mutating intent with structured wait_for_lease: true is allowed.
+	// Planner cannot fill a worker slot with a lease waiter even when it sets the
+	// structured escape hatch. The operator-facing main agent can still queue
+	// that work deliberately.
 	waitIntent := json.RawMessage(`{"summary":"POST deployment test on https://edge.lab.local/","wait_for_lease":true}`)
 	res, err = plannerTS.addIntent().Call(t.Context(), waitIntent, nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "do not dispatch another mutating intent") {
+		t.Fatalf("expected planner wait_for_lease intent rejected, got err=%v res=%s", err, res.Flatten())
+	}
+	humanTS := NewToolSet(store, "human")
+	humanTS.SetTaskID(task.ID)
+	humanTS.SetAssetStore(as, as.Companies())
+	humanTS.SetStatefulGuard(sg)
+	res, err = humanTS.addIntent().Call(t.Context(), waitIntent, nil)
 	if err != nil || res.IsError {
-		t.Fatalf("expected structured wait_for_lease=true mutating intent allowed, got err=%v res=%s", err, res.Flatten())
+		t.Fatalf("expected operator-directed wait_for_lease intent allowed, got err=%v res=%s", err, res.Flatten())
 	}
 
 	// Seed + planner overlap: lease acquired on same task blocks a competing planner mutating intent even if held by a seed intent.

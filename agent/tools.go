@@ -2567,7 +2567,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 const addIntentToolDescription = "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n" +
 	"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.\n" +
 	"Future-scheduled work: when an action must wait for a future time or service window, set not_before instead of creating a worker intent that sleeps or polls until the time arrives. Before adding one, reuse an existing matching future intent instead of duplicating it. Worker runs have a fixed wall-clock budget; sleeping consumes it and ends as exhausted. Call report_planning_wait citing the scheduled intent only when no ready or running work remains.\n" +
-	"Stateful targets: check mutation_leases / lease_status before dispatching a competing mutating intent on an already-leased host (prefer read-only work, wait, or kill_work if stale)."
+	"Stateful targets: check mutation_leases / lease_status before dispatching. The planner must not create another mutating intent on a host whose holder is progressing, including one marked wait_for_lease; use read-only work, another host, or wait for the holder to finish (kill_work only if stale)."
 
 const addIntentNotBeforeDescription = "Optional RFC3339 timestamp with timezone; the intent is not dispatched before it is due. Use this for future time/window waits (checkpoints, service-hours gates, rate windows) instead of sleeping or polling inside a worker intent. Reuse an existing matching future intent; call report_planning_wait citing it (and other real prerequisites) only when no ready or running work remains."
 
@@ -2585,7 +2585,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"reopen_reason":  str("required when reopening a closed hypothesis"),
 			"gains":          map[string]any{"type": "array", "description": "capabilities this intent aims to acquire (capability ids or {verb,object} objects)", "items": map[string]any{}},
 			"consumes":       map[string]any{"type": "array", "description": "capabilities this intent depends on (capability ids or {verb,object} objects)", "items": map[string]any{}},
-			"wait_for_lease": map[string]any{"type": "boolean", "description": "set true when queuing a mutating intent intentionally onto a host with an active mutation lease so the worker calls wait_for_lease first"},
+			"wait_for_lease": map[string]any{"type": "boolean", "description": "operator/manual override for deliberately queued mutating work; Planner calls cannot use it to bypass an active lease because worker slots must not be occupied by lease waiters"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if trimmed := bytes.TrimSpace(in); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

@@ -245,6 +245,9 @@ func TestTaskPauseCauseSurvivesImmediateResume(t *testing.T) {
 	if taskExecutionPaused(agent.AbortGoalMet) {
 		t.Fatal("goal completion was misclassified as a task pause")
 	}
+	if !taskExecutionPaused(agent.AbortPPPoERedial) {
+		t.Fatal("PPPoE maintenance must return cancelled intents to the open frontier")
+	}
 }
 
 func TestDeleteCancellationReturnsRunningIntentToFrontier(t *testing.T) {

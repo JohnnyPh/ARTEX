@@ -30,6 +30,7 @@ func InvalidateLLMIdleConnections() uint64 {
 type llmConnectionGenerationTransport struct {
 	base       http.RoundTripper
 	closer     idleConnectionCloser
+	clone      func() (http.RoundTripper, idleConnectionCloser)
 	generation *atomic.Uint64
 
 	mu   sync.Mutex
@@ -43,23 +44,45 @@ func newLLMConnectionGenerationTransport(base http.RoundTripper, closer idleConn
 	if closer == nil || generation == nil {
 		return base
 	}
-	return &llmConnectionGenerationTransport{
+	wrapped := &llmConnectionGenerationTransport{
 		base:       base,
 		closer:     closer,
 		generation: generation,
 		seen:       generation.Load(),
 	}
+	// A fresh Transport has a fresh HTTP/1 keep-alive pool and HTTP/2 client
+	// connection set. Merely closing idle connections is insufficient when an
+	// old HTTP/2 connection is still unwinding a cancelled stream during an
+	// egress cutover: the next stream can otherwise be multiplexed onto that
+	// old-public-IP connection. Clone the exported configuration once and swap
+	// to a new pool whenever the network generation changes.
+	if transport, ok := base.(*http.Transport); ok {
+		template := transport.Clone()
+		wrapped.clone = func() (http.RoundTripper, idleConnectionCloser) {
+			next := template.Clone()
+			return next, next
+		}
+	}
+	return wrapped
 }
 
 func (t *llmConnectionGenerationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.mu.Lock()
 	current := t.generation.Load()
+	var retired idleConnectionCloser
 	if current != t.seen {
-		t.closer.CloseIdleConnections()
+		retired = t.closer
+		if t.clone != nil {
+			t.base, t.closer = t.clone()
+		}
 		t.seen = current
 	}
+	base := t.base
 	t.mu.Unlock()
-	return t.base.RoundTrip(req)
+	if retired != nil {
+		retired.CloseIdleConnections()
+	}
+	return base.RoundTrip(req)
 }
 
 func (t *llmConnectionGenerationTransport) CloseIdleConnections() {
