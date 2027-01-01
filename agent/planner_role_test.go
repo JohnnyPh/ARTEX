@@ -16,12 +16,14 @@ import (
 // roleInnerHooks stands for the hooks of the server: it records the calls that
 // reach it and refuses the ones named in block, so no command runs.
 type roleInnerHooks struct {
-	mu     sync.Mutex
-	block  []string
-	update []byte
-	stop   bool
-	calls  []string
-	posts  int
+	mu        sync.Mutex
+	block     []string
+	update    []byte
+	stop      bool
+	calls     []string
+	posts     int
+	reminder  string
+	reminders int
 }
 
 func (h *roleInnerHooks) PreToolUse(_ context.Context, name string, _ []byte) (bool, string, []byte) {
@@ -35,6 +37,11 @@ func (h *roleInnerHooks) PreToolUse(_ context.Context, name string, _ []byte) (b
 }
 
 func (h *roleInnerHooks) PostToolUse(context.Context, string, []byte, []byte, bool) { h.posts++ }
+
+func (h *roleInnerHooks) SystemReminder() string {
+	h.reminders++
+	return h.reminder
+}
 
 func (h *roleInnerHooks) Stop(context.Context, []llm.Message) (bool, []string, string) {
 	if !h.stop {
@@ -198,8 +205,12 @@ func TestPlannerRoleNeverRefusesPlanning(t *testing.T) {
 
 func TestPlannerRoleComposesWithOtherHooks(t *testing.T) {
 	t.Parallel()
-	inner := &roleInnerHooks{block: []string{"Bash"}, update: []byte(`{"updated":true}`), stop: true}
+	inner := &roleInnerHooks{block: []string{"Bash"}, update: []byte(`{"updated":true}`), stop: true, reminder: "owner correction"}
 	role := newPlannerRoleHooks(inner, workersRan(false))
+	reminder := dynamicSystemReminder(role)
+	if reminder == nil || reminder() != "owner correction" || inner.reminders != 1 {
+		t.Fatalf("request-boundary system reminder was not forwarded through the Planner role wrapper")
+	}
 	if block, msg, _ := role.PreToolUse(t.Context(), "Bash", nil); !block || msg != "refused by the inner hooks" {
 		t.Fatalf("inner refusal = %v %q", block, msg)
 	}

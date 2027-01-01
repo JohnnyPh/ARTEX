@@ -104,6 +104,18 @@ func (h *plannerRoleHooks) PostToolUse(ctx context.Context, name string, input, 
 	}
 }
 
+// SystemReminder preserves the optional request-boundary control channel of the
+// wrapped orchestration hooks. Without this forwarding method, wrapping Planner
+// hooks for role enforcement hides owner steering from dynamicSystemReminder:
+// the queue stays pending, Stop keeps injecting a control handoff, and one
+// planning round can poll workers indefinitely while seeing only the date.
+func (h *plannerRoleHooks) SystemReminder() string {
+	if source, ok := h.inner.(systemReminderSource); ok {
+		return source.SystemReminder()
+	}
+	return ""
+}
+
 func (h *plannerRoleHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
 	if h.inner != nil {
 		return h.inner.Stop(ctx, messages)
