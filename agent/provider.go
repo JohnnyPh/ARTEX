@@ -754,12 +754,17 @@ func (c Config) quotaAwareHTTPClient(sessionHeaderKey string) (*http.Client, err
 	}
 	header, idle := c.ResponseTimeouts()
 	base := c.HTTPTransport
+	var closer idleConnectionCloser
 	if base == nil {
 		transport.ResponseHeaderTimeout = header
 		base = transport
+		closer = transport
+	} else {
+		closer, _ = base.(idleConnectionCloser)
 	}
+	base = newLLMTimeoutTransport(newLLMConnectionGenerationTransport(base, closer, &llmConnectionGeneration), header, idle)
 	return &http.Client{Transport: quotaAwareTransport{
-		base:             newLLMTimeoutTransport(base, header, idle),
+		base:             base,
 		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
 		userAgent:        strings.TrimSpace(c.UserAgent),
 	}}, nil

@@ -36,6 +36,11 @@ func TestProfileResponseTimeouts(t *testing.T) {
 		} else if tc.profile >= 0 {
 			t.Fatalf("profile %v did not install the timeout transport", tc.profile)
 		}
+		if generation, ok := base.(*llmConnectionGenerationTransport); ok {
+			base = generation.base
+		} else {
+			t.Fatalf("profile %v did not install the connection-generation transport", tc.profile)
+		}
 		if got := base.(*http.Transport).ResponseHeaderTimeout; got != tc.header {
 			t.Fatalf("profile %v: native header timeout = %v, want %v", tc.profile, got, tc.header)
 		}

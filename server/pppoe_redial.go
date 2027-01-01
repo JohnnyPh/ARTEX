@@ -135,6 +135,8 @@ func (s *Server) beginPPPoEMaintenance(ctx context.Context) (*TurnQuiesce, bool,
 		}
 		s.cancelAllChats(agent.AbortPPPoERedial)
 	}
+	generation := agent.InvalidateLLMIdleConnections()
+	log.Printf("[pppoe] invalidated idle LLM connections before cutover (generation=%d)", generation)
 	return h, forced, nil
 }
 
