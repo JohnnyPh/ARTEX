@@ -266,8 +266,8 @@
 }
 
 # RouterOS can initially flag mark rules created inside an import scope as
-# invalid. Running a stored script after that scope commits revalidates the
-# enum-valued actions without removing connection marks.
-/system/script/run artex-pppoe-revalidate
+# invalid. A delayed job runs after the import transaction commits and
+# revalidates the enum-valued actions without removing connection marks.
+:execute { :delay 1s; /system/script/run artex-pppoe-revalidate }
 
 :put "ARTEX PPPoE per-connection A/B redial installed"
