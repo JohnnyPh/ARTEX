@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"regexp"
 	"slices"
@@ -2078,6 +2079,7 @@ type intentItem struct {
 	Gains        []json.RawMessage `json:"gains"`
 	Consumes     []json.RawMessage `json:"consumes"`
 	WaitForLease bool              `json:"wait_for_lease,omitempty"`
+	MutationMode string            `json:"mutation_mode,omitempty"`
 }
 
 const (
@@ -2468,6 +2470,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if err := t.checkActiveLeaseForNewIntent(it); err != nil {
 		return 0, err
 	}
+	if err := t.checkCompetingMutationIntent(it); err != nil {
+		return 0, err
+	}
 	gateWarn, err := t.checkGateConstantIntent(it)
 	if err != nil {
 		return 0, err
@@ -2531,6 +2536,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if it.WaitForLease {
 		payload["wait_for_lease"] = true
 	}
+	if stateful, mode, err := normalizedIntentMutationMode(it); err != nil {
+		return 0, err
+	} else if mode != "" {
+		payload["mutation_mode"] = mode
+		payload["stateful"] = stateful
+	}
 	if capWarn != "" {
 		payload["capability_shadow_warning"] = capWarn
 	}
@@ -2566,27 +2577,39 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 
 const addIntentToolDescription = "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n" +
 	"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.\n" +
+	"Every batch item must declare mutation_mode=read_only or stateful. Use stateful when the worker may log in, submit, create, update, delete, place an order, change a cart/session/account, exploit, upload, or otherwise alter remote state; read_only means every planned target action is GET/HEAD/OPTIONS and cannot change state. A Planner batch may contain at most one stateful intent per host, and an existing open/running/paused stateful intent on that host must be steered or allowed to finish instead of adding a lease waiter.\n" +
 	"Future-scheduled work: when an action must wait for a future time or service window, set not_before instead of creating a worker intent that sleeps or polls until the time arrives. Before adding one, reuse an existing matching future intent instead of duplicating it. Worker runs have a fixed wall-clock budget; sleeping consumes it and ends as exhausted. Call report_planning_wait citing the scheduled intent only when no ready or running work remains.\n" +
 	"Stateful targets: check mutation_leases / lease_status before dispatching. The planner must not create another mutating intent on a host whose holder is progressing, including one marked wait_for_lease; use read-only work, another host, or wait for the holder to finish (kill_work only if stale)."
 
 const addIntentNotBeforeDescription = "Optional RFC3339 timestamp with timezone; the intent is not dispatched before it is due. Use this for future time/window waits (checkpoints, service-hours gates, rate windows) instead of sleeping or polling inside a worker intent. Reuse an existing matching future intent; call report_planning_wait citing it (and other real prerequisites) only when no ready or running work remains."
 
 func (t *ToolSet) addIntent() actool.CoreTool {
+	intentProperties := map[string]any{
+		"summary":        str("one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
+		"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the target asset ids this direction tests/attacks (pass whenever possible; these are asset ids from list_assets, not exploration node ids)"},
+		"not_before":     str(addIntentNotBeforeDescription),
+		"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "optional upstream confirmed fact/finding node ids"},
+		"priority":       intp("priority 0-10, default 5"),
+		"hypothesis_id":  idp("optional: hypothesis node id this intent tests"),
+		"new_evidence":   str("required when reopening a closed hypothesis"),
+		"reopen_reason":  str("required when reopening a closed hypothesis"),
+		"gains":          map[string]any{"type": "array", "description": "capabilities this intent aims to acquire", "items": map[string]any{}},
+		"consumes":       map[string]any{"type": "array", "description": "capabilities this intent depends on", "items": map[string]any{}},
+		"wait_for_lease": map[string]any{"type": "boolean", "description": "operator/manual override for deliberately queued mutating work; Planner calls cannot use it to bypass an active lease"},
+		"mutation_mode":  map[string]any{"type": "string", "enum": []string{"read_only", "stateful"}, "description": "required in every batch item: read_only only when all target actions are GET/HEAD/OPTIONS and cannot change remote state; otherwise stateful"},
+	}
+	rootProperties := maps.Clone(intentProperties)
+	rootProperties["intents"] = map[string]any{
+		"type":        "array",
+		"description": "[Prefer this] filtered exploration directions, processed in order. At most one stateful item per host.",
+		"items": map[string]any{
+			"type":       "object",
+			"properties": intentProperties,
+			"required":   []string{"summary", "mutation_mode"},
+		},
+	}
 	return t.writeExpToolRaw("add_intent", addIntentToolDescription,
-		obj(map[string]any{
-			"intents":        map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"summary":        str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
-			"not_before":     str(addIntentNotBeforeDescription),
-			"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
-			"priority":       intp("priority 0-10, default 5"),
-			"hypothesis_id":  idp("optional: hypothesis node id this intent tests"),
-			"new_evidence":   str("required when reopening a closed hypothesis"),
-			"reopen_reason":  str("required when reopening a closed hypothesis"),
-			"gains":          map[string]any{"type": "array", "description": "capabilities this intent aims to acquire (capability ids or {verb,object} objects)", "items": map[string]any{}},
-			"consumes":       map[string]any{"type": "array", "description": "capabilities this intent depends on (capability ids or {verb,object} objects)", "items": map[string]any{}},
-			"wait_for_lease": map[string]any{"type": "boolean", "description": "operator/manual override for deliberately queued mutating work; Planner calls cannot use it to bypass an active lease because worker slots must not be occupied by lease waiters"},
-		}),
+		obj(rootProperties),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if trimmed := bytes.TrimSpace(in); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 				return actool.Errorf("invalid add_intent input: expected a JSON object"), nil

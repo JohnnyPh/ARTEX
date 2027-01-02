@@ -111,48 +111,36 @@ func (s *Server) getPPPoERedial(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) beginPPPoEMaintenance(ctx context.Context) (*TurnQuiesce, bool, error) {
-	qctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	h, err := s.engine.BeginGlobalTurnQuiesce(qctx, "ARTEX PPPoE make-before-break rotation")
-	if h == nil {
-		return nil, false, err
+// beginPPPoERotation serializes manual and scheduled RouterOS rotations without
+// gating or cancelling agent turns. RouterOS preserves each established flow on
+// its original PPP session, so there is no safe-turn boundary to wait for.
+func (s *Server) beginPPPoERotation() (uint64, error) {
+	s.pppoeMu.Lock()
+	defer s.pppoeMu.Unlock()
+	if s.pppoeMaintenance != 0 {
+		return 0, errors.New("PPPoE rotation is already active")
 	}
-	// An automatic RouterOS caller can disconnect before the safe boundary.
-	// That is not permission to force-cancel agent turns for a rotation the
-	// caller will no longer perform. Leave the handle to the caller so it can
-	// release the gate without a cutover.
-	if err != nil && ctx.Err() != nil {
-		return h, false, err
+	s.pppoeRotationSeq++
+	if s.pppoeRotationSeq == 0 {
+		s.pppoeRotationSeq++
 	}
-	forced := err != nil
-	if forced {
-		for _, taskID := range h.Tasks() {
-			s.engine.queueTaskResumeReminder(taskID,
-				"ARTEX rotated its dedicated PPPoE egress after waiting 30 seconds for a safe model-turn boundary. The still-running call was cancelled as the maintenance backstop. Inspect the last transcript entry before retrying it; continue from preserved state without assuming the tool or model itself was broken.", h.PendingCount(taskID))
-			s.engine.cancelExec(taskID, agent.AbortPPPoERedial)
-			s.cancelTaskChat(taskID, agent.AbortPPPoERedial)
-		}
-		s.cancelAllChats(agent.AbortPPPoERedial)
-	}
-	generation := agent.InvalidateLLMIdleConnections()
-	log.Printf("[pppoe] invalidated idle LLM connections before cutover (generation=%d)", generation)
-	return h, forced, nil
+	s.pppoeMaintenance = s.pppoeRotationSeq
+	return s.pppoeMaintenance, nil
 }
 
-func (s *Server) finishPPPoEMaintenance(h *TurnQuiesce, ok, forced bool) {
-	if h == nil {
-		return
+func (s *Server) finishPPPoERotation(id uint64, success bool) bool {
+	s.pppoeMu.Lock()
+	if id == 0 || s.pppoeMaintenance != id {
+		s.pppoeMu.Unlock()
+		return false
 	}
-	if !ok {
-		h.End("The planned PPPoE rotation failed before a verified cutover. Continue from the last persisted result; the platform did not intentionally invalidate a completed tool call.")
-		return
+	s.pppoeMaintenance = 0
+	s.pppoeMu.Unlock()
+	if success {
+		generation := agent.InvalidateLLMIdleConnections()
+		log.Printf("[pppoe] verified cutover; new LLM calls use connection generation=%d", generation)
 	}
-	reminder := "ARTEX completed a make-before-break rotation of its dedicated PPPoE egress. Continue from the last persisted tool result. Do not repeat a completed call solely because the public IP changed; retry only a call whose transcript shows no result."
-	if forced {
-		reminder += " The prior turn exceeded the 30-second maintenance grace and was cancelled, so inspect its final transcript entry before continuing."
-	}
-	h.End(reminder)
+	return true
 }
 
 func (s *Server) postPPPoERedial(w http.ResponseWriter, r *http.Request) {
@@ -172,16 +160,16 @@ func (s *Server) postPPPoERedial(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// The browser disconnecting must not tear down a half-entered maintenance
-	// gate. Once accepted, the bounded safe-turn drain and RouterOS operation are
-	// owned by the server.
-	h, forced, err := s.beginPPPoEMaintenance(context.Background())
+	// Once accepted, the RouterOS operation is owned by the server. It does not
+	// stop active turns: old connections drain on the old PPP session while new
+	// connections are marked onto the newly verified session.
+	rotationID, err := s.beginPPPoERotation()
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
 	ok := false
-	defer func() { s.finishPPPoEMaintenance(h, ok, forced) }()
+	defer func() { s.finishPPPoERotation(rotationID, ok) }()
 
 	redial := runRouterOSPPPoERedial
 	if s.pppoeRedialFn != nil {
@@ -195,7 +183,7 @@ func (s *Server) postPPPoERedial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok = true
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "forced_after_timeout": forced, "result": result})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "forced_after_timeout": false, "result": result})
 }
 
 func runRouterOSPPPoERedial(ctx context.Context, cfg pppoeRedialConfig, privateKey []byte) (pppoeRedialResult, error) {
@@ -275,25 +263,13 @@ func (s *Server) beginAutomaticPPPoERedial(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	s.pppoeMu.Lock()
-	defer s.pppoeMu.Unlock()
-	if s.pppoeMaintenance != nil {
-		writeErr(w, http.StatusConflict, "PPPoE maintenance is already active")
-		return
-	}
-	h, forced, err := s.beginPPPoEMaintenance(r.Context())
+	rotationID, err := s.beginPPPoERotation()
 	if err != nil {
-		if h != nil {
-			s.finishPPPoEMaintenance(h, false, false)
-		}
-		if r.Context().Err() == nil {
-			writeErr(w, http.StatusConflict, err.Error())
-		}
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	log.Printf("[pppoe] automatic redial reached a safe turn boundary (forced=%v)", forced)
-	s.pppoeMaintenance = h
-	go func(expected *TurnQuiesce) {
+	log.Printf("[pppoe] automatic make-before-break rotation accepted (id=%d)", rotationID)
+	go func(expected uint64) {
 		timer := time.NewTimer(2 * time.Minute)
 		defer timer.Stop()
 		if s.ctx == nil {
@@ -304,16 +280,11 @@ func (s *Server) beginAutomaticPPPoERedial(w http.ResponseWriter, r *http.Reques
 			case <-s.ctx.Done():
 			}
 		}
-		s.pppoeMu.Lock()
-		if s.pppoeMaintenance == expected {
-			s.pppoeMaintenance = nil
-			s.pppoeMu.Unlock()
-			s.finishPPPoEMaintenance(expected, false, false)
-			return
+		if s.finishPPPoERotation(expected, false) {
+			log.Printf("[pppoe] automatic rotation id=%d expired without cutover confirmation", expected)
 		}
-		s.pppoeMu.Unlock()
-	}(h)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "forced_after_timeout": forced})
+	}(rotationID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "forced_after_timeout": false})
 }
 
 func (s *Server) completeAutomaticPPPoERedial(w http.ResponseWriter, r *http.Request) {
@@ -327,15 +298,17 @@ func (s *Server) completeAutomaticPPPoERedial(w http.ResponseWriter, r *http.Req
 	}
 	_ = json.Unmarshal(data, &req)
 	s.pppoeMu.Lock()
-	h := s.pppoeMaintenance
-	s.pppoeMaintenance = nil
+	rotationID := s.pppoeMaintenance
 	s.pppoeMu.Unlock()
-	if h == nil {
+	if rotationID == 0 {
 		writeErr(w, http.StatusConflict, "PPPoE maintenance is not active")
 		return
 	}
 	log.Printf("[pppoe] automatic redial completed (success=%v)", req.Success)
-	s.finishPPPoEMaintenance(h, req.Success, false)
+	if !s.finishPPPoERotation(rotationID, req.Success) {
+		writeErr(w, http.StatusConflict, "PPPoE maintenance changed before completion")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

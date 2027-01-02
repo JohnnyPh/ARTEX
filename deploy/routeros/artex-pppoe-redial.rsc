@@ -1,15 +1,53 @@
 # ARTEX dedicated PPPoE A/B rotation for RouterOS 7.
 #
+# Existing connections retain a connection mark and therefore stay on the PPP
+# session on which they were created. The selector changes only the mark given
+# to NEW connections after the candidate PPP has passed its connectivity test.
+# The old PPP remains enabled and its 15 minute idle timeout retires it after
+# all marked flows drain. Do not FastTrack traffic sourced from 10.255.50.2.
+#
 # Prerequisites:
 # - PPPoE clients: pppoe-artex and pppoe-artex-b
-# - route comment: ARTEX-PPPOE default
-# - both clients use a PPP profile with idle-timeout=15m
-# - NAT covers both clients
-# - the ARTEX forward guard permits interface list ARTEX-PPPOE-EGRESS
-#
-# The force script dials and tests the inactive client before changing the
-# production route. The auto wrapper deliberately skips when the current
-# client is not running, so the hourly scheduler never wakes an idle session.
+# - compatibility route comment: ARTEX-PPPOE default
+# - both clients use a PPP profile with idle-timeout=15m and dial-on-demand=yes
+# - srcnat/NAT and the ARTEX forward guard cover both PPP interfaces
+
+:local productionRoute [/ip/route/find where comment="ARTEX-PPPOE default"]
+:if ([:len $productionRoute] = 0) do={ :error "ARTEX production route was not found" }
+:local initialGateway [/ip/route/get $productionRoute gateway]
+:local initialMark ""
+:if ($initialGateway = "pppoe-artex") do={
+    :set initialMark "artex-a"
+} else={
+    :if ($initialGateway = "pppoe-artex-b") do={
+        :set initialMark "artex-b"
+    } else={
+        :error ("Unexpected ARTEX PPPoE gateway: " . $initialGateway)
+    }
+}
+
+:if ([:len [/routing/table/find where name="to-artex-a"]] = 0) do={
+    /routing/table/add name="to-artex-a" fib
+}
+:if ([:len [/routing/table/find where name="to-artex-b"]] = 0) do={
+    /routing/table/add name="to-artex-b" fib
+}
+
+/ip/route/remove [find where comment="ARTEX-PPPOE A marked default"]
+/ip/route/remove [find where comment="ARTEX-PPPOE A no-fallback"]
+/ip/route/remove [find where comment="ARTEX-PPPOE B marked default"]
+/ip/route/remove [find where comment="ARTEX-PPPOE B no-fallback"]
+/ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex routing-table=to-artex-a distance=1 comment="ARTEX-PPPOE A marked default"
+/ip/route/add dst-address=0.0.0.0/0 type=blackhole routing-table=to-artex-a distance=254 comment="ARTEX-PPPOE A no-fallback"
+/ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex-b routing-table=to-artex-b distance=1 comment="ARTEX-PPPOE B marked default"
+/ip/route/add dst-address=0.0.0.0/0 type=blackhole routing-table=to-artex-b distance=254 comment="ARTEX-PPPOE B no-fallback"
+
+/ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE select active for new flows"]
+/ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route A marked flows"]
+/ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route B marked flows"]
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=$initialMark passthrough=yes comment="ARTEX-PPPOE select active for new flows"
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-a action=mark-routing new-routing-mark=to-artex-a passthrough=no comment="ARTEX-PPPOE route A marked flows"
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-b action=mark-routing new-routing-mark=to-artex-b passthrough=no comment="ARTEX-PPPOE route B marked flows"
 
 /system/script/remove [find where name="artex-pppoe-redial-force"]
 /system/script/remove [find where name="artex-pppoe-redial-auto"]
@@ -20,37 +58,57 @@
     :set artexPppoeRedialBusy true
 
     :local routeId [/ip/route/find where comment="ARTEX-PPPOE default"]
+    :local selectorId [/ip/firewall/mangle/find where comment="ARTEX-PPPOE select active for new flows"]
     :local active ""
+    :local activeMark ""
     :local candidate ""
+    :local candidateMark ""
     :local swapped false
 
     :onerror err in={
-        :if ([:len $routeId] = 0) do={ :error "ARTEX production route was not found" }
+        :if (([:len $routeId] = 0) || ([:len $selectorId] = 0)) do={
+            :error "ARTEX route or flow selector was not found"
+        }
         :set active [/ip/route/get $routeId gateway]
-        :if ($active = "pppoe-artex") do={
+        :set activeMark [/ip/firewall/mangle/get $selectorId new-connection-mark]
+        :if (($active = "pppoe-artex") && ($activeMark = "artex-a")) do={
             :set candidate "pppoe-artex-b"
+            :set candidateMark "artex-b"
         } else={
-            :if ($active = "pppoe-artex-b") do={
+            :if (($active = "pppoe-artex-b") && ($activeMark = "artex-b")) do={
                 :set candidate "pppoe-artex"
+                :set candidateMark "artex-a"
             } else={
-                :error ("Unexpected ARTEX PPPoE gateway: " . $active)
+                :error ("ARTEX route and selector disagree: " . $active . "/" . $activeMark)
             }
         }
 
         :local candidateId [/interface/pppoe-client/find where name=$candidate]
-        :local activeId [/interface/pppoe-client/find where name=$active]
-        :if (([:len $candidateId] = 0) || ([:len $activeId] = 0)) do={
-            :error "ARTEX PPPoE client pair is incomplete"
+        :if ([:len $candidateId] = 0) do={ :error "ARTEX PPPoE client pair is incomplete" }
+
+        # The first run after installing these rules may still have pre-existing
+        # unmarked flows. Let those drain on the compatibility route before its
+        # gateway is changed; every connection created after install is marked.
+        :local unmarkedFlows 0
+        :foreach connectionId in=[/ip/firewall/connection/find where src-address~"10.255.50.2"] do={
+            :local existingMark [/ip/firewall/connection/get $connectionId connection-mark]
+            :if (([:len $existingMark] = 0) || ($existingMark = "no-mark")) do={
+                :set unmarkedFlows ($unmarkedFlows + 1)
+            }
+        }
+        :if ($unmarkedFlows > 0) do={
+            :error ("Pre-install ARTEX flows are still unmarked: " . $unmarkedFlows)
         }
 
-        # Reset and establish the inactive side without touching production.
+        # Never recycle a PPP interface while an established connection still
+        # belongs to it. The hourly job may safely retry after those flows end.
+        :if ([:len [/ip/firewall/connection/find where connection-mark=$candidateMark]] > 0) do={
+            :error ("Candidate still drains established flows: " . $candidateMark)
+        }
+
         /interface/pppoe-client/set $candidateId disabled=yes dial-on-demand=yes
         :delay 1s
         /interface/pppoe-client/set $candidateId disabled=no dial-on-demand=yes
-
-        # A routed probe bound to the candidate generates the demand packet, so
-        # RouterOS establishes the standby while it is already in its final
-        # on-demand mode. No post-swap mode change or reconnect is needed.
         :local initialReplies [/ping address=1.1.1.1 count=3 interval=500ms interface=$candidate]
 
         :local connected false
@@ -74,23 +132,21 @@
         :if ([:len $oldAddressId] > 0) do={ :set oldAddress [/ip/address/get $oldAddressId address] }
         :if ([:len $newAddressId] > 0) do={ :set newAddress [/ip/address/get $newAddressId address] }
 
-        # Both PPP interfaces are already covered by the interface-list guard
-        # and NAT, so the production cutover is one route write.
+        # One selector write is the cutover. Existing conntrack entries keep
+        # their old connection marks, while new flows receive candidateMark.
+        /ip/firewall/mangle/set $selectorId new-connection-mark=$candidateMark
         /ip/route/set $routeId gateway=$candidate
         :set swapped true
-        /ip/firewall/connection/remove [find where src-address~"10.255.50.2"]
-        :delay 1s
-        /interface/pppoe-client/set $activeId disabled=yes dial-on-demand=yes
 
         :put ("ARTEX_PPPOE_REDIAL_OK old=" . $oldAddress . " new=" . $newAddress . " active=" . $candidate)
     } do={
         :if ($swapped) do={
+            /ip/firewall/mangle/set $selectorId new-connection-mark=$activeMark
             /ip/route/set $routeId gateway=$active
-            /ip/firewall/connection/remove [find where src-address~"10.255.50.2"]
         }
         :if ($candidate != "") do={
             :local failedId [/interface/pppoe-client/find where name=$candidate]
-            :if ([:len $failedId] > 0) do={
+            :if (([:len $failedId] > 0) && ([:len [/ip/firewall/connection/find where connection-mark=$candidateMark]] = 0)) do={
                 /interface/pppoe-client/set $failedId disabled=yes dial-on-demand=yes
             }
         }
@@ -122,15 +178,15 @@
         :local begun false
 
         :onerror err in={
-            /tool/fetch url=$beginURL http-method=post http-header-field=$header http-data="{}" output=none idle-timeout=45s
+            /tool/fetch url=$beginURL http-method=post http-header-field=$header http-data="{}" output=none idle-timeout=15s
             :set begun true
             /system/script/run artex-pppoe-redial-force
-            /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":true}" output=none idle-timeout=45s
+            /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":true}" output=none idle-timeout=15s
             :set begun false
         } do={
             :if ($begun) do={
                 :onerror cleanupErr in={
-                    /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":false}" output=none idle-timeout=45s
+                    /tool/fetch url=$completeURL http-method=post http-header-field=$header http-data="{\"success\":false}" output=none idle-timeout=15s
                 } do={
                     :log error ("ARTEX PPPoE maintenance release failed: " . $cleanupErr)
                 }
@@ -145,4 +201,4 @@
 /system/scheduler/add name="artex-pppoe-hourly-redial" start-time=00:00:00 interval=1h disabled=yes \
     on-event="artex-pppoe-redial-auto" policy=read,write,test comment="SET_ARTEX_MAINTENANCE_TOKEN_BEFORE_ENABLING"
 
-:put "ARTEX PPPoE A/B redial scripts installed"
+:put "ARTEX PPPoE per-connection A/B redial installed"

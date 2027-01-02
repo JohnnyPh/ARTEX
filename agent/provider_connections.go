@@ -10,6 +10,15 @@ type idleConnectionCloser interface {
 	CloseIdleConnections()
 }
 
+// llmConnectionPoolCloner is implemented by application transports that wrap
+// an owned connection pool. Closing idle connections is not sufficient at an
+// egress generation change because a live HTTP/2 connection may still accept
+// new streams. A clone gives the next request a wholly independent pool while
+// already-running requests finish on the retired one.
+type llmConnectionPoolCloner interface {
+	CloneForLLMConnectionGeneration() http.RoundTripper
+}
+
 var llmConnectionGeneration atomic.Uint64
 
 // InvalidateLLMIdleConnections advances the network generation for every LLM
@@ -62,6 +71,12 @@ func newLLMConnectionGenerationTransport(base http.RoundTripper, closer idleConn
 			next := template.Clone()
 			return next, next
 		}
+	} else if cloner, ok := base.(llmConnectionPoolCloner); ok {
+		wrapped.clone = func() (http.RoundTripper, idleConnectionCloser) {
+			next := cloner.CloneForLLMConnectionGeneration()
+			closer, _ := next.(idleConnectionCloser)
+			return next, closer
+		}
 	}
 	return wrapped
 }
@@ -73,7 +88,9 @@ func (t *llmConnectionGenerationTransport) RoundTrip(req *http.Request) (*http.R
 	if current != t.seen {
 		retired = t.closer
 		if t.clone != nil {
-			t.base, t.closer = t.clone()
+			if next, closer := t.clone(); next != nil && closer != nil {
+				t.base, t.closer = next, closer
+			}
 		}
 		t.seen = current
 	}

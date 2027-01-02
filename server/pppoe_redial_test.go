@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testPPPoEPrivateKey(t *testing.T) string {
@@ -113,32 +114,56 @@ func TestAutomaticPPPoERedialRoutesUseMaintenanceTokenWithoutSession(t *testing.
 	}
 }
 
-func TestAutomaticPPPoERedialCallerDisconnectDoesNotCancelTurns(t *testing.T) {
+func TestAutomaticPPPoERedialDoesNotGateOrCancelTurns(t *testing.T) {
 	e := NewEngine(nil)
 	runCtx, stopRun := context.WithCancel(context.Background())
 	defer stopRun()
-	_, done := e.registerTurnRun(runCtx, "39")
+	boundary, done := e.registerTurnRun(runCtx, "39")
 	defer done()
 	s := &Server{engine: e}
-	requestCtx, disconnect := context.WithCancel(context.Background())
-	disconnect()
-	h, forced, err := s.beginPPPoEMaintenance(requestCtx)
-	if err == nil || h == nil || forced {
-		t.Fatalf("handle=%v forced=%v err=%v, want a retained non-forced handle", h, forced, err)
+	rotationID, err := s.beginPPPoERotation()
+	if err != nil || rotationID == 0 {
+		t.Fatalf("rotation=%d err=%v", rotationID, err)
 	}
-	if pending := h.PendingCount("39"); pending != 1 {
-		t.Fatalf("pending=%d, want the running turn left intact", pending)
+	returned := make(chan string, 1)
+	go func() { returned <- boundary() }()
+	select {
+	case reminder := <-returned:
+		if reminder != "" {
+			t.Fatalf("unexpected rotation reminder %q", reminder)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("PPPoE rotation gated an active agent turn")
 	}
-	h.End("automatic redial request disconnected; no cutover occurred")
+	if !s.finishPPPoERotation(rotationID, true) {
+		t.Fatal("could not finish active rotation")
+	}
 }
 
-func TestRouterOSAutomaticRedialWaitsPastTurnGrace(t *testing.T) {
+func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "deploy", "routeros", "artex-pppoe-redial.rsc"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	script := string(b)
-	if got := strings.Count(script, "idle-timeout=45s"); got != 3 {
-		t.Fatalf("RouterOS begin/complete fetch timeout count=%d, want 3", got)
+	for _, forbidden := range []string{
+		`/ip/firewall/connection/remove [find where src-address~"10.255.50.2"]`,
+		`/interface/pppoe-client/set $activeId disabled=yes`,
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("RouterOS redial still tears down established flows: %s", forbidden)
+		}
+	}
+	for _, required := range []string{
+		`:set candidateMark "artex-a"`,
+		`:set candidateMark "artex-b"`,
+		`ARTEX-PPPOE select active for new flows`,
+		`new-routing-mark=to-artex-a`,
+		`new-routing-mark=to-artex-b`,
+		`connection-mark=$candidateMark`,
+	} {
+		if !strings.Contains(script, required) {
+			t.Fatalf("RouterOS redial is missing flow-preserving rule %q", required)
+		}
 	}
 }

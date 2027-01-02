@@ -1274,8 +1274,8 @@ type skillFileNode struct {
 	Files         []string `json:"files"`
 	// Usage ledger (db/skill_usage.go). Calls is 0 and LastUsed nil for a skill that
 	// was never invoked — the ledger only has rows for skills agents actually loaded.
-	Calls    int        `json:"calls"`
-	Tasks    int        `json:"tasks"`
+	Calls         int        `json:"calls"`
+	Tasks         int        `json:"tasks"`
 	Agents        []string   `json:"usage_agents"`
 	VisibleAgents []int64    `json:"visible_agents"`
 	LastUsed      *time.Time `json:"last_used,omitempty"`
@@ -3121,6 +3121,27 @@ type guardedModelTransport struct {
 	base     *http.Transport
 	proxy    string
 	checkURL bool
+}
+
+// CloseIdleConnections and CloneForLLMConnectionGeneration expose the owned
+// net/http pool through the URL-guard wrapper. Without these, the provider's
+// egress-generation transport sees only an opaque RoundTripper and a PPPoE
+// cutover can multiplex resumed requests onto the old HTTP/2 connection.
+func (t *guardedModelTransport) CloseIdleConnections() {
+	if t != nil && t.base != nil {
+		t.base.CloseIdleConnections()
+	}
+}
+
+func (t *guardedModelTransport) CloneForLLMConnectionGeneration() http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	next := *t
+	if t.base != nil {
+		next.base = t.base.Clone()
+	}
+	return &next
 }
 
 func (t *guardedModelTransport) RoundTrip(req *http.Request) (*http.Response, error) {

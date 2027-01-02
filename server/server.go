@@ -145,7 +145,8 @@ type Server struct {
 	readyPG readyCache
 
 	pppoeMu          sync.Mutex
-	pppoeMaintenance *TurnQuiesce
+	pppoeRotationSeq uint64
+	pppoeMaintenance uint64
 	pppoeRedialFn    func(context.Context, pppoeRedialConfig, []byte) (pppoeRedialResult, error) // test seam
 
 	llmReloadMu sync.Mutex // serializes configuration reads through global publication

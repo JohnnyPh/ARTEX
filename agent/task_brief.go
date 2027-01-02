@@ -302,6 +302,37 @@ func intentLooksMutating(summary string) bool {
 	return false
 }
 
+const (
+	intentMutationReadOnly = "read_only"
+	intentMutationStateful = "stateful"
+)
+
+// normalizedIntentMutationMode combines the model's structured declaration
+// with the legacy summary classifier. The explicit field makes coordination
+// independent of the language used in the summary; the classifier remains the
+// compatibility path for old/single calls and rejects a false read-only label
+// when the summary itself clearly requests a mutation.
+func normalizedIntentMutationMode(it intentItem) (stateful bool, mode string, err error) {
+	mode = strings.ToLower(strings.TrimSpace(it.MutationMode))
+	inferred := intentLooksMutating(it.Summary)
+	switch mode {
+	case "":
+		if inferred {
+			return true, intentMutationStateful, nil
+		}
+		return false, intentMutationReadOnly, nil
+	case intentMutationReadOnly:
+		if inferred {
+			return false, "", fmt.Errorf("mutation_mode=read_only contradicts a summary that requests a state-changing action; use mutation_mode=stateful or rewrite the direction as GET/HEAD/OPTIONS only")
+		}
+		return false, mode, nil
+	case intentMutationStateful:
+		return true, mode, nil
+	default:
+		return false, "", fmt.Errorf("mutation_mode must be read_only or stateful")
+	}
+}
+
 func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
 	seen := map[string]bool{}
 	var hosts []string
@@ -351,7 +382,11 @@ func (t *ToolSet) checkActiveLeaseForNewIntent(it intentItem) error {
 	if !intercept.StatefulGuardEnabled() || t.statefulGuard == nil || t.taskID <= 0 {
 		return nil
 	}
-	if !intentLooksMutating(it.Summary) {
+	stateful, _, err := normalizedIntentMutationMode(it)
+	if err != nil {
+		return err
+	}
+	if !stateful {
 		return nil
 	}
 	if it.WaitForLease && t.worker != "planner" {

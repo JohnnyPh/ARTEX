@@ -76,3 +76,15 @@ func TestGuardModelConfigKeepsRedirectsOnOrigin(t *testing.T) {
 		t.Fatalf("same-origin redirect: %v", err)
 	}
 }
+
+func TestGuardedModelTransportClonesItsHTTPPool(t *testing.T) {
+	base := &http.Transport{}
+	guarded := &guardedModelTransport{base: base}
+	clone, ok := guarded.CloneForLLMConnectionGeneration().(*guardedModelTransport)
+	if !ok || clone == nil || clone.base == nil {
+		t.Fatalf("clone = %#v", clone)
+	}
+	if clone == guarded || clone.base == base {
+		t.Fatal("connection-generation clone reused the wrapper or its HTTP pool")
+	}
+}

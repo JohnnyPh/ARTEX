@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -19,6 +20,62 @@ func isInFlightIntentState(state string) bool {
 	default:
 		return false
 	}
+}
+
+func intentItemFromNode(n *db.Node) intentItem {
+	it := intentItem{Summary: intentPayloadSummary(n)}
+	if n == nil {
+		return it
+	}
+	var payload struct {
+		MutationMode string `json:"mutation_mode"`
+	}
+	_ = json.Unmarshal(n.Payload, &payload)
+	it.MutationMode = payload.MutationMode
+	for _, id := range intentPayloadAssets(n) {
+		it.AssetIDs = append(it.AssetIDs, json.RawMessage(fmt.Sprintf("%d", id)))
+	}
+	return it
+}
+
+// checkCompetingMutationIntent closes the race before a mutation lease exists:
+// a Planner batch can create several open intents before any worker claims one,
+// so an active-lease-only check lets all of them occupy slots and later wait on
+// the same host lease. Persisted mutation_mode makes this language-independent;
+// legacy intents fall back to the summary classifier.
+func (t *ToolSet) checkCompetingMutationIntent(it intentItem) error {
+	if t.worker != "planner" || t.ts == nil {
+		return nil
+	}
+	stateful, _, err := normalizedIntentMutationMode(it)
+	if err != nil || !stateful {
+		return err
+	}
+	hosts := t.extractIntentTargetHosts(it)
+	if len(hosts) == 0 {
+		return nil
+	}
+	existing, err := t.ts.ListAllByKind(db.KindIntent, 100)
+	if err != nil {
+		return fmt.Errorf("cannot verify existing stateful work: %w", err)
+	}
+	for _, n := range existing {
+		if n == nil || !isInFlightIntentState(n.State) {
+			continue
+		}
+		other := intentItemFromNode(n)
+		otherStateful, _, modeErr := normalizedIntentMutationMode(other)
+		if modeErr != nil || !otherStateful {
+			continue
+		}
+		for _, host := range t.extractIntentTargetHosts(other) {
+			if !slices.Contains(hosts, host) {
+				continue
+			}
+			return fmt.Errorf("host %s already has in-flight stateful intent #%d (%q): do not dispatch another worker that will wait for the same mutation lease; steer intent #%d or let it finish, and keep other batch items read-only or on another host", host, n.ID, intentPayloadSummary(n), n.ID)
+		}
+	}
+	return nil
 }
 
 // intentPayloadAssets extracts the asset ids bound to an intent node,

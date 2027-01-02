@@ -127,3 +127,35 @@ func TestAddIntentRejectsDuplicateInFlight(t *testing.T) {
 		t.Fatalf("same direction on a different asset refused: %s", otherAsset.Flatten())
 	}
 }
+
+func TestAddIntentBatchRejectsSecondStatefulIntentOnSameHostBeforeLease(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("stateful batch coordination", "test", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	tools := NewToolSet(d.Exploration(task.ExplorationID), "planner")
+	batch := callGuardTool(t, tools.addIntent(), `{"intents":[
+		{"summary":"POST https://api.example.test/cart to create a marker item","mutation_mode":"stateful"},
+		{"summary":"DELETE https://api.example.test/cart/marker to verify cleanup authorization","mutation_mode":"stateful"}
+	]}`)
+	var out struct {
+		IDs    []int64           `json:"ids"`
+		Errors map[string]string `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(batch.Flatten()), &out); err != nil {
+		t.Fatal(batch.Flatten(), err)
+	}
+	if len(out.IDs) != 2 || out.IDs[0] <= 0 || out.IDs[1] != 0 ||
+		!strings.Contains(out.Errors["1"], "already has in-flight stateful intent") {
+		t.Fatalf("same-host stateful batch was not serialized: %s", batch.Flatten())
+	}
+
+	readOnly := callGuardTool(t, tools.addIntent(), `{"summary":"GET https://api.example.test/cart headers to compare cache controls","mutation_mode":"read_only"}`)
+	if readOnly.IsError {
+		t.Fatalf("read-only same-host work should remain parallel: %s", readOnly.Flatten())
+	}
+}
