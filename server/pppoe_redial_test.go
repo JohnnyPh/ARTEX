@@ -161,6 +161,7 @@ func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 		`:set candidateMark "artex-a"`,
 		`:set candidateMark "artex-b"`,
 		`ARTEX-PPPOE select active for new flows`,
+		`dst-address-type=!local`,
 		`new-routing-mark=to-artex-a`,
 		`new-routing-mark=to-artex-b`,
 		`connection-mark=$candidateMark`,
