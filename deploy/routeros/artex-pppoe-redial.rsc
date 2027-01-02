@@ -85,6 +85,20 @@
 
 /system/script/remove [find where name="artex-pppoe-redial-force"]
 /system/script/remove [find where name="artex-pppoe-redial-auto"]
+/system/script/remove [find where name="artex-pppoe-revalidate"]
+
+/system/script/add name="artex-pppoe-revalidate" policy=read,write,test source={
+    /ip/firewall/mangle/set [find where comment="ARTEX-PPPOE keep transit local"] action=accept
+    :local selectorId [/ip/firewall/mangle/find where comment="ARTEX-PPPOE select active for new flows"]
+    :local installedMark [/ip/firewall/mangle/get $selectorId new-connection-mark]
+    :if ($installedMark = "artex-a") do={
+        /ip/firewall/mangle/set $selectorId new-connection-mark=artex-a
+    } else={
+        /ip/firewall/mangle/set $selectorId new-connection-mark=artex-b
+    }
+    /ip/firewall/mangle/set [find where comment="ARTEX-PPPOE route A marked flows"] new-routing-mark=to-artex
+    /ip/firewall/mangle/set [find where comment="ARTEX-PPPOE route B marked flows"] new-routing-mark=to-artex-test
+}
 
 /system/script/add name="artex-pppoe-redial-force" policy=read,write,test source={
     :global artexPppoeRedialBusy
@@ -252,19 +266,8 @@
 }
 
 # RouterOS can initially flag mark rules created inside an import scope as
-# invalid. Re-setting their enum-valued actions in a second committed scope
-# makes validation deterministic without removing connection marks.
-:do {
-:local selectorId [/ip/firewall/mangle/find where comment="ARTEX-PPPOE select active for new flows"]
-:local installedMark [/ip/firewall/mangle/get $selectorId new-connection-mark]
-/ip/firewall/mangle/set [find where comment="ARTEX-PPPOE keep transit local"] action=accept
-:if ($installedMark = "artex-a") do={
-    /ip/firewall/mangle/set $selectorId new-connection-mark=artex-a
-} else={
-    /ip/firewall/mangle/set $selectorId new-connection-mark=artex-b
-}
-/ip/firewall/mangle/set [find where comment="ARTEX-PPPOE route A marked flows"] new-routing-mark=to-artex
-/ip/firewall/mangle/set [find where comment="ARTEX-PPPOE route B marked flows"] new-routing-mark=to-artex-test
-}
+# invalid. Running a stored script after that scope commits revalidates the
+# enum-valued actions without removing connection marks.
+/system/script/run artex-pppoe-revalidate
 
 :put "ARTEX PPPoE per-connection A/B redial installed"
