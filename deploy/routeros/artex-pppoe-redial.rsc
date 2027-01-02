@@ -48,9 +48,9 @@
 /ip/route/remove [find where comment="ARTEX-PPPOE B marked default"]
 /ip/route/remove [find where comment="ARTEX-PPPOE B no-fallback"]
 /ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex routing-table=to-artex-a distance=1 comment="ARTEX-PPPOE A marked default"
-/ip/route/add dst-address=0.0.0.0/0 type=blackhole routing-table=to-artex-a distance=254 comment="ARTEX-PPPOE A no-fallback"
+/ip/route/add dst-address=0.0.0.0/0 blackhole routing-table=to-artex-a distance=254 comment="ARTEX-PPPOE A no-fallback"
 /ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex-b routing-table=to-artex-b distance=1 comment="ARTEX-PPPOE B marked default"
-/ip/route/add dst-address=0.0.0.0/0 type=blackhole routing-table=to-artex-b distance=254 comment="ARTEX-PPPOE B no-fallback"
+/ip/route/add dst-address=0.0.0.0/0 blackhole routing-table=to-artex-b distance=254 comment="ARTEX-PPPOE B no-fallback"
 
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE select active for new flows"]
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route A marked flows"]
