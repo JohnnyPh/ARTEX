@@ -166,6 +166,7 @@ func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 		`new-routing-mark=to-artex-test`,
 		`new-connection-mark=artex-a`,
 		`new-connection-mark=artex-b`,
+		`mangle/set [find where comment="ARTEX-PPPOE route A marked flows"] new-routing-mark=to-artex`,
 		`connection-mark=$candidateMark`,
 		`:set schedulerComment [/system/scheduler/get $existingScheduler comment]`,
 		`comment=$schedulerComment`,

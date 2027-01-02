@@ -74,6 +74,18 @@
 /ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-a action=mark-routing new-routing-mark=to-artex passthrough=no comment="ARTEX-PPPOE route A marked flows"
 /ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-b action=mark-routing new-routing-mark=to-artex-test passthrough=no comment="ARTEX-PPPOE route B marked flows"
 
+# RouterOS can initially flag mark rules created inside an import scope as
+# invalid. Re-setting their enum-valued actions after all dependencies exist
+# makes validation deterministic without removing connection marks.
+/ip/firewall/mangle/set [find where comment="ARTEX-PPPOE keep transit local"] action=accept
+:if ($initialMark = "artex-a") do={
+    /ip/firewall/mangle/set [find where comment="ARTEX-PPPOE select active for new flows"] new-connection-mark=artex-a
+} else={
+    /ip/firewall/mangle/set [find where comment="ARTEX-PPPOE select active for new flows"] new-connection-mark=artex-b
+}
+/ip/firewall/mangle/set [find where comment="ARTEX-PPPOE route A marked flows"] new-routing-mark=to-artex
+/ip/firewall/mangle/set [find where comment="ARTEX-PPPOE route B marked flows"] new-routing-mark=to-artex-test
+
 # Remove the short-lived tables from early revisions after no mangle rule uses
 # them. This is cleanup only; established flows retain their connection marks.
 /ip/route/remove [find where comment="ARTEX-PPPOE A marked default"]
