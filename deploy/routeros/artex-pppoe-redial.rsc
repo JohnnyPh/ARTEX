@@ -12,6 +12,7 @@
 # - both clients use a PPP profile with idle-timeout=15m and dial-on-demand=yes
 # - srcnat/NAT and the ARTEX forward guard cover both PPP interfaces
 
+:do {
 :local productionRoute [/ip/route/find where comment="ARTEX-PPPOE default"]
 :if ([:len $productionRoute] = 0) do={ :error "ARTEX production route was not found" }
 :local existingScheduler [/system/scheduler/find where name="artex-pppoe-hourly-redial"]
@@ -207,5 +208,6 @@
 /system/scheduler/remove [find where name="artex-pppoe-hourly-redial"]
 /system/scheduler/add name="artex-pppoe-hourly-redial" start-time=00:00:00 interval=1h disabled=$schedulerDisabled \
     on-event="artex-pppoe-redial-auto" policy=read,write,test comment=$schedulerComment
+}
 
 :put "ARTEX PPPoE per-connection A/B redial installed"

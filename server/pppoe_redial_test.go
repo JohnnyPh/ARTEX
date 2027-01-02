@@ -146,6 +146,9 @@ func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := string(b)
+	if !strings.Contains(script, ":do {\n:local productionRoute") {
+		t.Fatal("RouterOS installer locals are not enclosed in one import scope")
+	}
 	for _, forbidden := range []string{
 		`/ip/firewall/connection/remove [find where src-address~"10.255.50.2"]`,
 		`/interface/pppoe-client/set $activeId disabled=yes`,
