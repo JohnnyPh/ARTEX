@@ -24,42 +24,64 @@
         :set schedulerWasDisabled false
     }
 }
-:local initialGateway [/ip/route/get $productionRoute gateway]
 :local initialMark ""
-:if ($initialGateway = "pppoe-artex") do={
-    :set initialMark "artex-a"
-} else={
-    :if ($initialGateway = "pppoe-artex-b") do={
-        :set initialMark "artex-b"
+:local oldSelector [/ip/firewall/mangle/find where comment="ARTEX-PPPOE select active for new flows"]
+:if ([:len $oldSelector] > 0) do={
+    :set initialMark [/ip/firewall/mangle/get $oldSelector new-connection-mark]
+}
+:if ($initialMark = "") do={
+    :local initialGateway [/ip/route/get $productionRoute gateway]
+    :if ($initialGateway = "pppoe-artex") do={
+        :set initialMark "artex-a"
     } else={
-        :error ("Unexpected ARTEX PPPoE gateway: " . $initialGateway)
+        :if ($initialGateway = "pppoe-artex-b") do={
+            :set initialMark "artex-b"
+        } else={
+            :error ("Unexpected ARTEX PPPoE gateway: " . $initialGateway)
+        }
     }
 }
-
-:if ([:len [/routing/table/find where name="to-artex-a"]] = 0) do={
-    /routing/table/add name="to-artex-a" fib
-}
-:if ([:len [/routing/table/find where name="to-artex-b"]] = 0) do={
-    /routing/table/add name="to-artex-b" fib
+:if (($initialMark != "artex-a") && ($initialMark != "artex-b")) do={
+    :error ("Unexpected ARTEX flow selector: " . $initialMark)
 }
 
-/ip/route/remove [find where comment="ARTEX-PPPOE A marked default"]
-/ip/route/remove [find where comment="ARTEX-PPPOE A no-fallback"]
-/ip/route/remove [find where comment="ARTEX-PPPOE B marked default"]
-/ip/route/remove [find where comment="ARTEX-PPPOE B no-fallback"]
-/ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex routing-table=to-artex-a distance=1 comment="ARTEX-PPPOE A marked default"
-/ip/route/add dst-address=0.0.0.0/0 blackhole routing-table=to-artex-a distance=254 comment="ARTEX-PPPOE A no-fallback"
-/ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex-b routing-table=to-artex-b distance=1 comment="ARTEX-PPPOE B marked default"
-/ip/route/add dst-address=0.0.0.0/0 blackhole routing-table=to-artex-b distance=254 comment="ARTEX-PPPOE B no-fallback"
+# RouterOS 7.25 only accepts routing marks for tables that predate this
+# installer. Keep the existing to-artex/to-artex-test pair fixed to A/B.
+/ip/route/set $productionRoute gateway=pppoe-artex routing-table=to-artex
+:local testRoute [/ip/route/find where comment="ARTEX-PPPOE test"]
+:if ([:len $testRoute] = 0) do={
+    /ip/route/add dst-address=0.0.0.0/0 gateway=pppoe-artex-b routing-table=to-artex-test distance=1 comment="ARTEX-PPPOE test"
+} else={
+    /ip/route/set $testRoute gateway=pppoe-artex-b routing-table=to-artex-test
+}
+:if ([:len [/ip/route/find where comment="ARTEX-PPPOE blackhole"]] = 0) do={
+    /ip/route/add dst-address=0.0.0.0/0 blackhole routing-table=to-artex distance=254 comment="ARTEX-PPPOE blackhole"
+}
+:if ([:len [/ip/route/find where comment="ARTEX-PPPOE test blackhole"]] = 0) do={
+    /ip/route/add dst-address=0.0.0.0/0 blackhole routing-table=to-artex-test distance=254 comment="ARTEX-PPPOE test blackhole"
+}
 
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE select active for new flows"]
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route A marked flows"]
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route B marked flows"]
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE keep transit local"]
 /ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 dst-address=10.255.50.0/30 action=accept comment="ARTEX-PPPOE keep transit local"
-/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=$initialMark passthrough=yes comment="ARTEX-PPPOE select active for new flows"
-/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-a action=mark-routing new-routing-mark=to-artex-a passthrough=no comment="ARTEX-PPPOE route A marked flows"
-/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-b action=mark-routing new-routing-mark=to-artex-b passthrough=no comment="ARTEX-PPPOE route B marked flows"
+:if ($initialMark = "artex-a") do={
+    /ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=artex-a passthrough=yes comment="ARTEX-PPPOE select active for new flows"
+} else={
+    /ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=artex-b passthrough=yes comment="ARTEX-PPPOE select active for new flows"
+}
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-a action=mark-routing new-routing-mark=to-artex passthrough=no comment="ARTEX-PPPOE route A marked flows"
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-b action=mark-routing new-routing-mark=to-artex-test passthrough=no comment="ARTEX-PPPOE route B marked flows"
+
+# Remove the short-lived tables from early revisions after no mangle rule uses
+# them. This is cleanup only; established flows retain their connection marks.
+/ip/route/remove [find where comment="ARTEX-PPPOE A marked default"]
+/ip/route/remove [find where comment="ARTEX-PPPOE A no-fallback"]
+/ip/route/remove [find where comment="ARTEX-PPPOE B marked default"]
+/ip/route/remove [find where comment="ARTEX-PPPOE B no-fallback"]
+:if ([:len [/routing/table/find where name="to-artex-a"]] > 0) do={ /routing/table/remove [find where name="to-artex-a"] }
+:if ([:len [/routing/table/find where name="to-artex-b"]] > 0) do={ /routing/table/remove [find where name="to-artex-b"] }
 
 /system/script/remove [find where name="artex-pppoe-redial-force"]
 /system/script/remove [find where name="artex-pppoe-redial-auto"]
@@ -69,7 +91,6 @@
     :if ($artexPppoeRedialBusy = true) do={ :error "ARTEX PPPoE redial is already running" }
     :set artexPppoeRedialBusy true
 
-    :local routeId [/ip/route/find where comment="ARTEX-PPPOE default"]
     :local selectorId [/ip/firewall/mangle/find where comment="ARTEX-PPPOE select active for new flows"]
     :local active ""
     :local activeMark ""
@@ -78,20 +99,21 @@
     :local swapped false
 
     :onerror err in={
-        :if (([:len $routeId] = 0) || ([:len $selectorId] = 0)) do={
-            :error "ARTEX route or flow selector was not found"
+        :if ([:len $selectorId] = 0) do={
+            :error "ARTEX flow selector was not found"
         }
-        :set active [/ip/route/get $routeId gateway]
         :set activeMark [/ip/firewall/mangle/get $selectorId new-connection-mark]
-        :if (($active = "pppoe-artex") && ($activeMark = "artex-a")) do={
+        :if ($activeMark = "artex-a") do={
+            :set active "pppoe-artex"
             :set candidate "pppoe-artex-b"
             :set candidateMark "artex-b"
         } else={
-            :if (($active = "pppoe-artex-b") && ($activeMark = "artex-b")) do={
+            :if ($activeMark = "artex-b") do={
+                :set active "pppoe-artex-b"
                 :set candidate "pppoe-artex"
                 :set candidateMark "artex-a"
             } else={
-                :error ("ARTEX route and selector disagree: " . $active . "/" . $activeMark)
+                :error ("Unexpected ARTEX flow selector: " . $activeMark)
             }
         }
 
@@ -146,15 +168,21 @@
 
         # One selector write is the cutover. Existing conntrack entries keep
         # their old connection marks, while new flows receive candidateMark.
-        /ip/firewall/mangle/set $selectorId new-connection-mark=$candidateMark
-        /ip/route/set $routeId gateway=$candidate
+        :if ($candidateMark = "artex-a") do={
+            /ip/firewall/mangle/set $selectorId new-connection-mark=artex-a
+        } else={
+            /ip/firewall/mangle/set $selectorId new-connection-mark=artex-b
+        }
         :set swapped true
 
         :put ("ARTEX_PPPOE_REDIAL_OK old=" . $oldAddress . " new=" . $newAddress . " active=" . $candidate)
     } do={
         :if ($swapped) do={
-            /ip/firewall/mangle/set $selectorId new-connection-mark=$activeMark
-            /ip/route/set $routeId gateway=$active
+            :if ($activeMark = "artex-a") do={
+                /ip/firewall/mangle/set $selectorId new-connection-mark=artex-a
+            } else={
+                /ip/firewall/mangle/set $selectorId new-connection-mark=artex-b
+            }
         }
         :if ($candidate != "") do={
             :local failedId [/interface/pppoe-client/find where name=$candidate]
@@ -171,9 +199,15 @@
 }
 
 /system/script/add name="artex-pppoe-redial-auto" policy=read,write,test source={
-    :local routeId [/ip/route/find where comment="ARTEX-PPPOE default"]
-    :if ([:len $routeId] = 0) do={ :error "ARTEX production route was not found" }
-    :local active [/ip/route/get $routeId gateway]
+    :local selectorId [/ip/firewall/mangle/find where comment="ARTEX-PPPOE select active for new flows"]
+    :if ([:len $selectorId] = 0) do={ :error "ARTEX flow selector was not found" }
+    :local activeMark [/ip/firewall/mangle/get $selectorId new-connection-mark]
+    :local active ""
+    :if ($activeMark = "artex-a") do={
+        :set active "pppoe-artex"
+    } else={
+        :if ($activeMark = "artex-b") do={ :set active "pppoe-artex-b" } else={ :error ("Unexpected ARTEX flow selector: " . $activeMark) }
+    }
     :local activeId [/interface/pppoe-client/find where name=$active]
     :if ([:len $activeId] = 0) do={ :error ("Unexpected ARTEX PPPoE gateway: " . $active) }
 
