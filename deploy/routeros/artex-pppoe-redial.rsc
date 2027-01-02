@@ -55,9 +55,11 @@
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE select active for new flows"]
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route A marked flows"]
 /ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE route B marked flows"]
-/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 dst-address-type=!local connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=$initialMark passthrough=yes comment="ARTEX-PPPOE select active for new flows"
-/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 dst-address-type=!local connection-mark=artex-a action=mark-routing new-routing-mark=to-artex-a passthrough=no comment="ARTEX-PPPOE route A marked flows"
-/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 dst-address-type=!local connection-mark=artex-b action=mark-routing new-routing-mark=to-artex-b passthrough=no comment="ARTEX-PPPOE route B marked flows"
+/ip/firewall/mangle/remove [find where comment="ARTEX-PPPOE keep transit local"]
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 dst-address=10.255.50.0/30 action=accept comment="ARTEX-PPPOE keep transit local"
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=$initialMark passthrough=yes comment="ARTEX-PPPOE select active for new flows"
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-a action=mark-routing new-routing-mark=to-artex-a passthrough=no comment="ARTEX-PPPOE route A marked flows"
+/ip/firewall/mangle/add chain=prerouting src-address=10.255.50.2 connection-mark=artex-b action=mark-routing new-routing-mark=to-artex-b passthrough=no comment="ARTEX-PPPOE route B marked flows"
 
 /system/script/remove [find where name="artex-pppoe-redial-force"]
 /system/script/remove [find where name="artex-pppoe-redial-auto"]

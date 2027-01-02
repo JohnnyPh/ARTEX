@@ -160,8 +160,8 @@ func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 	for _, required := range []string{
 		`:set candidateMark "artex-a"`,
 		`:set candidateMark "artex-b"`,
+		`ARTEX-PPPOE keep transit local`,
 		`ARTEX-PPPOE select active for new flows`,
-		`dst-address-type=!local`,
 		`new-routing-mark=to-artex-a`,
 		`new-routing-mark=to-artex-b`,
 		`connection-mark=$candidateMark`,
