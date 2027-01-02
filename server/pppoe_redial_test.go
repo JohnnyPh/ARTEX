@@ -161,6 +161,8 @@ func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 		`new-routing-mark=to-artex-a`,
 		`new-routing-mark=to-artex-b`,
 		`connection-mark=$candidateMark`,
+		`:set schedulerComment [/system/scheduler/get $existingScheduler comment]`,
+		`comment=$schedulerComment`,
 	} {
 		if !strings.Contains(script, required) {
 			t.Fatalf("RouterOS redial is missing flow-preserving rule %q", required)
