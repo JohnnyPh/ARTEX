@@ -166,6 +166,7 @@ func TestRouterOSRedialPreservesEstablishedFlows(t *testing.T) {
 		`connection-mark=$candidateMark`,
 		`:set schedulerComment [/system/scheduler/get $existingScheduler comment]`,
 		`comment=$schedulerComment`,
+		`:if (!$schedulerWasDisabled) do={`,
 	} {
 		if !strings.Contains(script, required) {
 			t.Fatalf("RouterOS redial is missing flow-preserving rule %q", required)

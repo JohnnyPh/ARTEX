@@ -17,10 +17,12 @@
 :if ([:len $productionRoute] = 0) do={ :error "ARTEX production route was not found" }
 :local existingScheduler [/system/scheduler/find where name="artex-pppoe-hourly-redial"]
 :local schedulerComment "SET_ARTEX_MAINTENANCE_TOKEN_BEFORE_ENABLING"
-:local schedulerDisabled true
+:local schedulerWasDisabled true
 :if ([:len $existingScheduler] > 0) do={
     :set schedulerComment [/system/scheduler/get $existingScheduler comment]
-    :set schedulerDisabled [/system/scheduler/get $existingScheduler disabled]
+    :if ([/system/scheduler/get $existingScheduler disabled] = false) do={
+        :set schedulerWasDisabled false
+    }
 }
 :local initialGateway [/ip/route/get $productionRoute gateway]
 :local initialMark ""
@@ -206,8 +208,11 @@
 }
 
 /system/scheduler/remove [find where name="artex-pppoe-hourly-redial"]
-/system/scheduler/add name="artex-pppoe-hourly-redial" start-time=00:00:00 interval=1h disabled=$schedulerDisabled \
+/system/scheduler/add name="artex-pppoe-hourly-redial" start-time=00:00:00 interval=1h disabled=yes \
     on-event="artex-pppoe-redial-auto" policy=read,write,test comment=$schedulerComment
+:if (!$schedulerWasDisabled) do={
+    /system/scheduler/enable [find where name="artex-pppoe-hourly-redial"]
+}
 }
 
 :put "ARTEX PPPoE per-connection A/B redial installed"
